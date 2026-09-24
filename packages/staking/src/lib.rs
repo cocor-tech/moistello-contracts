@@ -199,46 +199,7 @@ impl Staking {
     ) -> Result<(), types::StakingError> {
         contract::update_admin(&env, &current_admin, &new_admin)
     }
-
-    pub fn top_up(env: Env, user: Address, amount: i128) -> Result<(), types::StakingError> {
-        contract::top_up(&env, &user, amount)
-    }
-
-    pub fn get_time_weighted_amount(env: Env, user: Address) -> i128 {
-        contract::get_time_weighted_amount(&env, &user)
-    }
-    pub fn get_slash_notice_period(env: Env) -> u64 {
-        contract::get_slash_notice_period(&env)
-    }
-
-    pub fn set_slash_notice_period(
-        env: Env,
-        admin: Address,
-        period_seconds: u64,
-    ) -> Result<(), types::StakingError> {
-        contract::set_slash_notice_period(&env, &admin, period_seconds)
-    }
-
-    pub fn get_slash_notice(env: Env, user: Address) -> Option<(i128, u64, Address)> {
-        contract::get_slash_notice(&env, &user)
-    }
-
-    pub fn cancel_slash(
-        env: Env,
-        admin: Address,
-        user: Address,
-    ) -> Result<(), types::StakingError> {
-        contract::cancel_slash(&env, &admin, &user)
-    }
-
-    pub fn execute_slash(
-        env: Env,
-        admin: Address,
-        user: Address,
-    ) -> Result<(), types::StakingError> {
-        contract::execute_slash(&env, &admin, &user)
-    }
-    /// #523 — Slash a staker's collateral proportional to shortfall.
+/// #523 — Slash a staker's collateral proportional to shortfall.
     /// Returns the actual amount slashed (min of shortfall and stake).
     pub fn slash(
         env: Env,
@@ -249,24 +210,16 @@ impl Staking {
         contract::slash(&env, &admin, &user, shortfall)
     }
 
-    /// #467 — Open a slashing notice period; execute after the period elapses
-    /// or cancel it while the notice is still active.
-    pub fn create_slash_notice(
-        env: Env,
-        admin: Address,
-        user: Address,
-        amount: i128,
-    ) -> Result<(), types::StakingError> {
-        contract::create_slash_notice(&env, &admin, &user, amount)
+    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: soroban_sdk::BytesN<32>) -> Result<(), types::StakingError> {
+        contract::upgrade(&env, &admin, &new_wasm_hash)
     }
 
-    /// #445 — Paginated active stakers query.
-    pub fn query_stakers_page(
-        env: Env,
-        cursor: u32,
-        limit: u32,
-    ) -> Result<types::StakersPage, types::StakingError> {
-        contract::query_stakers_page(&env, cursor, limit)
+    pub fn set_implementation(env: Env, admin: Address, new_impl: Address) -> Result<(), types::StakingError> {
+        contract::set_implementation(&env, &admin, &new_impl)
+    }
+
+    pub fn get_implementation(env: Env) -> Option<Address> {
+        contract::get_implementation(&env)
     }
 }
 

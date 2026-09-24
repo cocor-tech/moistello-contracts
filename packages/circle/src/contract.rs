@@ -562,64 +562,275 @@ pub fn contribute(
     if amount > circle.contribution_amount {
         return Err(CircleError::Overpayment);
     }
-    if amount < circle.contribution_amount {
-        return Err(CircleError::Underpayment);
+    let organizer_score = scoring::get_score(env, &config.organizer);
+    if organizer_score > 0 {
+        if config.max_members > scoring::max_circle_size(env, &config.organizer) {
+            return Err(CircleError::CircleSizeExceedsTier);
+        }
+        if config.contribution_amount > scoring::max_contribution(env, &config.organizer) {
+            return Err(CircleError::ContributionExceedsTier);
+        }
+    } else if config.max_members > 100 {
+        return Err(CircleError::CircleSizeExceedsTier);
     }
-    // #406: Fast O(1) member status check avoiding full Vec<Member> deserialization
-    if let Some(status) = env
+    let circle = Circle {
+        id: env.current_contract_address(),
+        token: config.token.clone(),
+        name: config.name.clone(),
+        organizer: config.organizer.clone(),
+        factory: factory.clone(),
+        contribution_amount: config.contribution_amount,
+        max_members: config.max_members,
+        member_count: 0,
+        payout_type: config.payout_type,
+        total_rounds: config.total_rounds,
+        current_round: 0,
+        status: STATUS_PENDING,
+        started_at: 0,
+        created_at: env.ledger().timestamp(),
+        contribution_deadline_seconds: config.contribution_deadline_seconds,
+        min_moi_score: config.min_moi_score,
+        collateral_amount: config.collateral_amount,
+        penalty_bps: config.penalty_bps,
+        grace_period_seconds: config.grace_period_seconds,
+        max_strikes: config.max_strikes,
+        payout_bitmap: 0,
+        total_payouts: 0,
+        total_fees: 0,
+        slug: config.slug.clone(),
+        health_score: 100,
+    };
+    env.storage().instance().set(&DataKey::Circle, &circle);
+    env.storage().instance().set(&DataKey::Admin, admin);
+    env.storage().instance().set(&DataKey::Factory, factory);
+    env.storage()
+        .persistent()
+        .set(&DataKey::Members, &Vec::<Member>::new(env));
+    env.storage()
+        .persistent()
+        .set(&DataKey::Contributions, &Vec::<Contribution>::new(env));
+    common::vrf::init_vrf(env, None, admin).map_err(|_| CircleError::InvalidAmount)?;
+    env.storage()
+        .persistent()
+        .set(&DataKey::Payouts, &Vec::<PayoutRecipient>::new(env));
+    env.storage()
+        .persistent()
+        .set(&DataKey::Bids, &Vec::<AuctionBid>::new(env));
+    env.storage()
+        .persistent()
+        .set(&DataKey::Votes, &Vec::<VoteEntry>::new(env));
+    let initial_hash = compute_circle_config_hash(env, &circle);
+    env.storage()
+        .persistent()
+        .set(&DataKey::RoundConfigSnapshot(0), &initial_hash);
+    Ok(())
+}
+/// Allows a member to join an active circle.
+///
+/// # Parameters
+/// - `env`: Contract execution environment
+/// - `member`: Address of the member attempting to join
+///
+/// # Returns
+/// - `Ok(())` on successful join
+/// - `Err(CircleError::ContractPaused)` if the contract is paused
+/// - `Err(CircleError::NotActive)` if reentrancy guard fails or circle status is DISPUTED/COMPLETED
+/// - `Err(CircleError::InsufficientMoiScore)` if member's MoiScore is below minimum threshold
+/// - `Err(CircleError::AllowlistNotPermitted)` if allowlist is configured and member is not on it
+/// - `Err(CircleError::AlreadyMember)` if member has already joined
+/// - `Err(CircleError::CircleFull)` if max_members limit has been reached
+/// - `Err(CircleError::VecAccessError)` if vector access fails
+///
+/// # Authorization
+/// Requires authentication from the `member` address.
+///
+/// # Panics
+/// Never panics. All errors are returned as typed CircleError variants.
+pub fn join(env: &Env, member: &Address) -> Result<(), CircleError> {
+    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
+    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
+    member.require_auth();
+    let mut circle: Circle = env
+        .storage()
+        .instance()
+        .get(&DataKey::Circle)
+        .ok_or(CircleError::NotInitialized)?;
+    if circle.status != STATUS_PENDING {
+        return Err(CircleError::NotActive);
+    }
+    // Organizer conflict of interest: disallow organizer joining unless explicitly allowed (#335)
+    let allow_organizer: bool = env
+        .storage()
+        .instance()
+        .get(&DataKey::AllowOrganizerJoin)
+        .unwrap_or(false);
+    if *member == circle.organizer && !allow_organizer {
+        return Err(CircleError::OrganizerCannotJoin);
+    }
+    let score = scoring::get_score(env, member);
+    if score < circle.min_moi_score {
+        return Err(CircleError::InsufficientMoiScore);
+    }
+    let allowlist: Vec<Address> = env
         .storage()
         .persistent()
-        .get::<DataKey, u32>(&DataKey::MemberStatus(member.clone()))
-    {
-        if status != MEMBER_ACTIVE {
-            return Err(CircleError::InvalidMemberStatus);
-        }
-    } else {
-        let members: Vec<Member> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Members)
-            .ok_or(CircleError::NotInitialized)?;
-        let mut found = false;
-        for i in 0..members.len() {
-            let m = members.get(i).ok_or(CircleError::VecAccessError)?;
-            if m.address == *member {
-                if m.status != MEMBER_ACTIVE {
-                    return Err(CircleError::InvalidMemberStatus);
-                }
-                found = true;
+        .get(&DataKey::Allowlist)
+        .unwrap_or_else(|| Vec::new(env));
+    if allowlist.len() > 0 {
+        let mut permitted = false;
+        for i in 0..allowlist.len() {
+            if allowlist.get(i).ok_or(CircleError::VecAccessError)? == *member {
+                permitted = true;
                 break;
             }
         }
-        if !found {
-            return Err(CircleError::NotMember);
+        if !permitted {
+            return Err(CircleError::AllowlistNotPermitted);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::MemberStatus(member.clone()), &MEMBER_ACTIVE);
     }
-    // #406: Fast O(1) single-entry contribution duplicate check
-    if env
+    let mut members: Vec<Member> = env
         .storage()
         .persistent()
-        .has(&DataKey::MemberContributed(member.clone(), round))
-    {
-        return Err(CircleError::AlreadyContributed);
+        .get(&DataKey::Members)
+        .unwrap_or_else(|| Vec::new(env));
+    for i in 0..members.len() {
+        if members.get(i).ok_or(CircleError::VecAccessError)?.address == *member {
+            return Err(CircleError::AlreadyMember);
+        }
     }
-    if let Some(contrib_map) = env
+    if members.len() as u32 >= circle.max_members {
+        return Err(CircleError::CircleFull);
+    }
+    if circle.collateral_amount > 0 {
+        let token_client = soroban_sdk::token::Client::new(env, &circle.token);
+        token_client.transfer(member, &circle.id, &circle.collateral_amount);
+    }
+    let now = env.ledger().timestamp();
+    let pos = members.len() as u32;
+    members.push_back(Member {
+        address: member.clone(),
+        position: pos,
+        joined_at: now,
+        strikes: 0,
+        status: MEMBER_ACTIVE,
+        exited_at: 0,
+        total_contributions: 0,
+        total_received: 0,
+    });
+    circle.member_count = circle
+        .member_count
+        .checked_add(1)
+        .ok_or(CircleError::InvalidAmount)?;
+    if circle.member_count >= circle.max_members && circle.status == STATUS_PENDING {
+        circle.status = STATUS_ACTIVE;
+        circle.started_at = now;
+    }
+    env.storage().instance().set(&DataKey::Circle, &circle);
+    env.storage().persistent().set(&DataKey::Members, &members);
+    env.events().publish(
+        (env.current_contract_address(), symbol_short!("joined")),
+        MemberJoined {
+            member: member.clone(),
+            position: pos,
+        },
+    );
+    Ok(())
+}
+/// Records a contribution from a circle member for the current round.
+///
+/// # Parameters
+/// - `env`: Contract execution environment
+/// - `member`: Address of the contributing member
+/// - `amount`: Contribution amount (must exactly match circle's configured contribution_amount)
+/// - `round`: Round number (must match circle's current_round)
+///
+/// # Returns
+/// - `Ok(())` on successful contribution
+/// - `Err(CircleError::ContractPaused)` if the contract is paused
+/// - `Err(CircleError::NotActive)` if reentrancy guard fails or circle status is not ACTIVE
+/// - `Err(CircleError::RoundNotCurrent)` if provided round does not match current_round
+/// - `Err(CircleError::ContributionMismatch)` if amount does not match configured contribution_amount
+/// - `Err(CircleError::NotMember)` if member has not joined the circle
+/// - `Err(CircleError::InvalidMemberStatus)` if member status is not ACTIVE
+/// - `Err(CircleError::AlreadyContributed)` if member has already contributed for this round
+/// - `Err(CircleError::VecAccessError)` if vector access fails
+///
+/// # Authorization
+/// Requires authentication from the `member` address.
+///
+/// # Panics
+/// Never panics. All errors are returned as typed CircleError variants.
+pub fn contribute(
+    env: &Env,
+    member: &Address,
+    amount: i128,
+    round: u32,
+) -> Result<(), CircleError> {
+    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
+    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
+    member.require_auth();
+    let mut circle: Circle = env
+        .storage()
+        .instance()
+        .get(&DataKey::Circle)
+        .ok_or(CircleError::NotInitialized)?;
+    if circle.status != STATUS_ACTIVE {
+        return Err(CircleError::NotActive);
+    }
+    if round != circle.current_round {
+        return Err(CircleError::RoundNotCurrent);
+    }
+    if is_payout_scheduled(env, round) {
+        return Err(CircleError::PayoutAlreadyScheduled);
+    }
+    if amount != circle.contribution_amount {
+        return Err(CircleError::ContributionMismatch);
+    }
+    let members: Vec<Member> = env
         .storage()
         .persistent()
-        .get::<Symbol, Map<(Address, u32), bool>>(&symbol_short!("contribs"))
-    {
-        if contrib_map.get((member.clone(), round)).unwrap_or(false) {
-            return Err(CircleError::AlreadyContributed);
+        .get(&DataKey::Members)
+        .ok_or(CircleError::NotInitialized)?;
+    let mut found = false;
+    for i in 0..members.len() {
+        let m = members.get(i).ok_or(CircleError::VecAccessError)?;
+        if m.address == *member {
+            if m.status != MEMBER_ACTIVE {
+                return Err(CircleError::InvalidMemberStatus);
+            }
+            found = true;
         }
+    }
+    if !found {
+        return Err(CircleError::NotMember);
     }
     let mut contributions: Vec<Contribution> = env
         .storage()
         .persistent()
         .get(&DataKey::Contributions)
         .unwrap_or_else(|| Vec::new(env));
+    let mut contribution_map: Map<(Address, u32), bool> = env
+        .storage()
+        .persistent()
+        .get(&symbol_short!("contribs"))
+        .unwrap_or_else(|| {
+            let mut m = Map::new(env);
+            for i in 0..contributions.len() {
+                if let Some(c) = contributions.get(i) {
+                    m.set((c.member.clone(), c.round), true);
+                }
+            }
+            env.storage()
+                .persistent()
+                .set(&symbol_short!("contribs"), &m);
+            m
+        });
+    if contribution_map
+        .get((member.clone(), round))
+        .unwrap_or(false)
+    {
+        return Err(CircleError::AlreadyContributed);
+    }
     let now = env.ledger().timestamp();
     let on_time = if circle.contribution_deadline_seconds > 0 {
         let deadline = circle
@@ -663,13 +874,15 @@ pub fn contribute(
             record_round_fee(env, round, 0, penalty)?;
             env.storage().instance().set(&DataKey::Circle, &circle);
             env.events().publish(
-                (env.current_contract_address(), symbol_short!("late_pen")),
-                LatePenaltyApplied {
-                    member: member.clone(),
+                (env.current_contract_address(), symbol_short!("pay_fail")),
+                PayoutFailed {
+                    recipient: recipient.clone(),
                     round,
-                    penalty,
+                    amount: dust,
+                    reason_code: CircleError::TransferFailed as u32,
                 },
             );
+            return Err(CircleError::TransferFailed);
         }
     }
 
@@ -684,38 +897,10 @@ pub fn contribute(
     env.storage()
         .persistent()
         .set(&DataKey::Contributions, &contributions);
-    // #406: Fast O(1) single-entry contribution record
+    contribution_map.set((member.clone(), round), true);
     env.storage()
         .persistent()
-        .set(&DataKey::MemberContributed(member.clone(), round), &true);
-    // #406: Pre-compute derived values at write time
-    let prev_total: i128 = env
-        .storage()
-        .persistent()
-        .get(&DataKey::RoundTotalContributed(round))
-        .unwrap_or(0);
-    env.storage()
-        .persistent()
-        .set(&DataKey::RoundTotalContributed(round), &prev_total.saturating_add(amount));
-    let mut round_contribs: Vec<Address> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::RoundContributors(round))
-        .unwrap_or_else(|| Vec::new(env));
-    round_contribs.push_back(member.clone());
-    env.storage()
-        .persistent()
-        .set(&DataKey::RoundContributors(round), &round_contribs);
-    if let Some(mut contrib_map) = env
-        .storage()
-        .persistent()
-        .get::<Symbol, Map<(Address, u32), bool>>(&symbol_short!("contribs"))
-    {
-        contrib_map.set((member.clone(), round), true);
-        env.storage()
-            .persistent()
-            .set(&symbol_short!("contribs"), &contrib_map);
-    }
+        .set(&symbol_short!("contribs"), &contribution_map);
     env.events().publish(
         (env.current_contract_address(), symbol_short!("contrib")),
         ContributionRecorded {
@@ -729,6 +914,141 @@ pub fn contribute(
         scoring::record_on_time_payment(env, member, &circle.id, amount, round);
         let _ = update_streak_internal(env, member, round);
     }
+    Ok(())
+}
+
+/// Batch contribution recording with atomic rollback and gas optimization.
+///
+/// Validates ALL inputs before any state changes. If any contribution fails,
+/// the entire transaction reverts (Soroban atomicity). Reduces storage reads
+/// by loading circle, members, and contributions once.
+pub fn batch_contribute(
+    env: &Env,
+    members: &Vec<Address>,
+    amounts: &Vec<i128>,
+    round: u32,
+) -> Result<(), CircleError> {
+    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
+    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
+    if members.len() == 0 || members.len() != amounts.len() {
+        return Err(CircleError::InvalidAmount);
+    }
+    if members.len() > 100 {
+        return Err(CircleError::InvalidAmount);
+    }
+    // Load circle once (gas optimization)
+    let circle: Circle = env
+        .storage()
+        .instance()
+        .get(&DataKey::Circle)
+        .ok_or(CircleError::NotInitialized)?;
+    if circle.status != STATUS_ACTIVE {
+        return Err(CircleError::NotActive);
+    }
+    if round != circle.current_round {
+        return Err(CircleError::RoundNotCurrent);
+    }
+    // Load members once
+    let stored_members: Vec<Member> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Members)
+        .ok_or(CircleError::NotInitialized)?;
+    // Build member lookup map for O(1) checks (gas optimization)
+    let mut member_status: Map<Address, u32> = Map::new(env);
+    for i in 0..stored_members.len() {
+        let m = stored_members.get(i).ok_or(CircleError::VecAccessError)?;
+        member_status.set(m.address.clone(), m.status);
+    }
+    // Load contributions and contribution map once
+    let mut contributions: Vec<Contribution> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Contributions)
+        .unwrap_or_else(|| Vec::new(env));
+    let mut contribution_map: Map<(Address, u32), bool> = env
+        .storage()
+        .persistent()
+        .get(&symbol_short!("contribs"))
+        .unwrap_or_else(|| {
+            let mut m = Map::new(env);
+            for i in 0..contributions.len() {
+                if let Some(c) = contributions.get(i) {
+                    m.set((c.member.clone(), c.round), true);
+                }
+            }
+            m
+        });
+    // === Validation phase: check ALL inputs before any state changes ===
+    for i in 0..members.len() {
+        let member = members.get(i).ok_or(CircleError::VecAccessError)?;
+        let amount = amounts.get(i).ok_or(CircleError::VecAccessError)?;
+        member.require_auth();
+        if amount != circle.contribution_amount {
+            return Err(CircleError::ContributionMismatch);
+        }
+        let status = member_status.get(member.clone()).ok_or(CircleError::NotMember)?;
+        if status != MEMBER_ACTIVE {
+            return Err(CircleError::InvalidMemberStatus);
+        }
+        if contribution_map.get((member.clone(), round)).unwrap_or(false) {
+            return Err(CircleError::AlreadyContributed);
+        }
+        contribution_map.set((member.clone(), round), true);
+    }
+    // === Execution phase: all validations passed, perform state changes ===
+    let token_client = soroban_sdk::token::Client::new(env, &circle.token);
+    let now = env.ledger().timestamp();
+    let on_time = now
+        <= circle
+            .started_at
+            .checked_add(circle.contribution_deadline_seconds)
+            .ok_or(CircleError::InvalidAmount)?;
+    let circle_id = circle.id.clone();
+    let registry_opt = env.storage().instance().get::<_, Address>(&DataKey::ReputationRegistry);
+    for i in 0..members.len() {
+        let member = members.get(i).ok_or(CircleError::VecAccessError)?;
+        let amount = amounts.get(i).ok_or(CircleError::VecAccessError)?;
+        token_client.transfer(&member, &circle_id, &amount);
+        contributions.push_back(Contribution {
+            member: member.clone(),
+            round,
+            amount,
+            timestamp: now,
+            on_time,
+            time_weight: now,
+        });
+        contribution_map.set((member.clone(), round), true);
+        env.events().publish(
+            (env.current_contract_address(), symbol_short!("contrib")),
+            ContributionRecorded {
+                member: member.clone(),
+                round,
+                amount,
+                on_time,
+            },
+        );
+        // Reputation callback (best-effort)
+        let mut fallback = true;
+        if let Some(registry) = &registry_opt {
+            let args: soroban_sdk::Vec<soroban_sdk::Val> = (member.clone(), 1u32, 1u32).into_val(env);
+            if env
+                .try_invoke_contract::<(), soroban_sdk::Error>(registry, &soroban_sdk::Symbol::new(env, "record"), args)
+                .is_ok()
+            {
+                fallback = false;
+            }
+        }
+        if fallback {
+            scoring::record_on_time_payment(env, &member, &circle_id, amount, round);
+        }
+    }
+    env.storage()
+        .persistent()
+        .set(&DataKey::Contributions, &contributions);
+    env.storage()
+        .persistent()
+        .set(&symbol_short!("contribs"), &contribution_map);
     Ok(())
 }
 /// Triggers payout for the current round based on the circle's payout type.
@@ -842,13 +1162,10 @@ fn record_round_fee(
     Ok(())
 }
 
-/// Pays out round `round` to its scheduled recipient.
-/// Callable by the organizer or the admin. Fails with `ContractPaused`
-/// when paused and `Unauthorized` for any other caller.
 pub fn trigger_payout(env: &Env, caller: &Address, round: u32) -> Result<(), CircleError> {
     pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::ReentrantCall)?;
-    let circle: Circle = env
+    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
+    let mut circle: Circle = env
         .storage()
         .instance()
         .get(&DataKey::Circle)
@@ -862,33 +1179,11 @@ pub fn trigger_payout(env: &Env, caller: &Address, round: u32) -> Result<(), Cir
         return Err(CircleError::Unauthorized);
     }
     caller.require_auth();
-    trigger_payout_internal(env, round)
-}
-
-/// Resolves `round` and advances `current_round`. Split out of
-/// `trigger_payout` so #325's deadline sweep can settle a round without
-/// impersonating the admin. Callers are responsible for having already
-/// authenticated and for holding the reentrancy guard.
-fn trigger_payout_internal(env: &Env, round: u32) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let mut circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
     if circle.status != STATUS_ACTIVE {
         return Err(CircleError::NotActive);
     }
     if round != circle.current_round {
         return Err(CircleError::RoundNotCurrent);
-    }
-    // #466 — refuse payouts before the circle has run for its configured
-    // minimum duration, so a circle cannot be created and immediately drained.
-    if circle.min_duration_seconds > 0 {
-        let elapsed = env.ledger().timestamp().saturating_sub(circle.created_at);
-        if elapsed < circle.min_duration_seconds {
-            return Err(CircleError::CircleDurationTooShort);
-        }
     }
     let (recipient, payout_type) = match circle.payout_type {
         PAYOUT_RANDOM => (payout::resolve_random(env, &circle, round)?, PAYOUT_RANDOM),
@@ -905,31 +1200,8 @@ fn trigger_payout_internal(env: &Env, round: u32) -> Result<(), CircleError> {
         PAYOUT_VOTE => (payout::resolve_vote(env, &circle, round)?, PAYOUT_VOTE),
         _ => return Err(CircleError::InvalidPayoutType),
     };
-    let mut members: Vec<Member> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Members)
-        .ok_or(CircleError::NotInitialized)?;
-
-    // Read once and shared with the deadline sweep's own accounting. This entry
-    // is already in the payout path's footprint, so it costs no extra ledger
-    // entry.
-    let contributors = round_contributors(env, round);
-
-    if !contribution_window_closed(env, &circle)
-        && active_members_awaiting(&members, &contributors) > 0
-    {
-        // #329: never advance past members who still owe a contribution while
-        // their window is open. Without this a member could be skipped silently
-        // and the round would move on before they were ever able to pay.
-        //
-        // Placed after recipient resolution but before any transfer, so it still
-        // blocks every state change and token movement while leaving the more
-        // specific recipient errors (e.g. an auction winner that has since
-        // exited) reachable.
-        return Err(CircleError::InvalidContributionRound);
-    }
-    let pool = round_contributed_total(env, round);
+    let pool = math::safe_mul(circle.contribution_amount, circle.member_count as i128)
+        .map_err(|_| CircleError::InvalidAmount)?;
     let fee_bps: u32 = env
         .storage()
         .instance()
@@ -1062,7 +1334,6 @@ fn trigger_payout_internal(env: &Env, round: u32) -> Result<(), CircleError> {
         .persistent()
         .get(&DataKey::Members)
         .ok_or(CircleError::NotInitialized)?;
-    let prev_bitmap = circle.payout_bitmap;
     // Issue #216: mark the recipient's position as paid in payout_bitmap.
     // resolve_random/resolve_fixed/resolve_auction/resolve_vote all check
     // this bitmap to avoid re-selecting an already-paid position, but
@@ -1098,23 +1369,7 @@ fn trigger_payout_internal(env: &Env, round: u32) -> Result<(), CircleError> {
                         (net_u.saturating_mul(w) / total_weighted) as i128
                     };
                     if share > 0 {
-                        if !matches!(
-                            token_client.try_transfer(&circle.id, &m.address, &share),
-                            Ok(Ok(()))
-                        ) {
-                            circle.payout_bitmap = prev_bitmap;
-                            env.storage().instance().set(&DataKey::Circle, &circle);
-                            env.events().publish(
-                                (env.current_contract_address(), symbol_short!("pay_fail")),
-                                PayoutFailed {
-                                    recipient: m.address.clone(),
-                                    round,
-                                    amount: share,
-                                    reason_code: CircleError::TransferFailed as u32,
-                                },
-                            );
-                            return Err(CircleError::TransferFailed);
-                        }
+                        token_client.transfer(&circle.id, &m.address, &share);
                         distributed = math::safe_add(distributed, share)
                             .map_err(|_| CircleError::InvalidAmount)?;
                         payouts.push_back(PayoutRecipient {
@@ -1142,117 +1397,6 @@ fn trigger_payout_internal(env: &Env, round: u32) -> Result<(), CircleError> {
         if let Some(treasury) = env
             .storage()
             .instance()
-            .get::<DataKey, Address>(&DataKey::Treasury)
-        {
-            deposit_protocol_fee(env, &circle.token, &treasury, &circle.id, fee);
-        }
-        record_round_fee(env, round, fee, 0)?;
-    }
-    if distributed < net {
-        let dust = math::safe_sub(net, distributed).map_err(|_| CircleError::InvalidAmount)?;
-        if !matches!(
-            token_client.try_transfer(&circle.id, &recipient, &dust),
-            Ok(Ok(()))
-        ) {
-            circle.payout_bitmap = prev_bitmap;
-            env.storage().instance().set(&DataKey::Circle, &circle);
-            env.events().publish(
-                (env.current_contract_address(), symbol_short!("pay_fail")),
-                PayoutFailed {
-                    recipient: recipient.clone(),
-                    round,
-                    amount: dust,
-                    reason_code: CircleError::TransferFailed as u32,
-                },
-            );
-            return Err(CircleError::TransferFailed);
-        }
-        payouts.push_back(PayoutRecipient {
-            recipient: recipient.clone(),
-            round,
-            amount: dust,
-            fee: 0,
-            payout_type,
-            timestamp: now,
-        });
-        for j in 0..members.len() {
-            let mut m2 = members.get(j).ok_or(CircleError::VecAccessError)?;
-            if m2.address == recipient.clone() {
-                m2.total_received = math::safe_add(m2.total_received, dust)
-                    .map_err(|_| CircleError::InvalidAmount)?;
-                members.set(j, m2);
-            }
-        }
-        distributed = math::safe_add(distributed, dust).map_err(|_| CircleError::InvalidAmount)?;
-    }
-    circle.current_round = circle
-        .current_round
-        .checked_add(1)
-        .ok_or(CircleError::InvalidAmount)?;
-    circle.total_payouts = math::safe_add(circle.total_payouts, distributed)
-        .map_err(|_| CircleError::InvalidAmount)?;
-    circle.total_fees =
-        math::safe_add(circle.total_fees, fee).map_err(|_| CircleError::InvalidAmount)?;
-    if circle.current_round >= circle.total_rounds {
-        circle.status = STATUS_COMPLETED;
-    } else {
-        let next_round_hash = compute_circle_config_hash(env, &circle);
-        env.storage()
-            .persistent()
-            .set(&DataKey::RoundConfigSnapshot(circle.current_round), &next_round_hash);
-    }
-    // Issue #369: recompute the health score after every round, from the
-    // just-updated Members list and full contribution history.
-    let health = calculate_health_score(env, &members, &all_contributions);
-    circle.health_score = health.score;
-    env.storage().instance().set(&DataKey::Circle, &circle);
-    env.storage().persistent().set(&DataKey::Payouts, &payouts);
-    env.storage().persistent().set(&DataKey::Members, &members);
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("health")),
-        CircleHealthUpdated {
-            health_score: health.score,
-            on_time_rate_bps: health.on_time_rate_bps,
-            completion_rate_bps: health.completion_rate_bps,
-            member_retention_bps: health.member_retention_bps,
-            round,
-        },
-    );
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("payout")),
-        PayoutExecuted {
-            recipient,
-            round,
-            amount: distributed,
-            fee,
-            payout_type,
-        },
-    );
-    if circle.status == STATUS_COMPLETED {
-        env.events().publish(
-            (env.current_contract_address(), symbol_short!("complete")),
-            CircleCompleted {
-                total_payouts: circle.total_payouts,
-            },
-        );
-        let mut graduated = false;
-        if circle.collateral_amount > 0 {
-            for i in 0..members.len() {
-                let m = members.get(i).ok_or(CircleError::NotInitialized)?;
-                if m.status == MEMBER_ACTIVE {
-                    token_client.transfer(&circle.id, &m.address, &circle.collateral_amount);
-                }
-            }
-        }
-        let final_members: Vec<Member> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Members)
-            .ok_or(CircleError::NotInitialized)?;
-        // #351: call reputation registry for boost; gracefully degrade if unavailable.
-        if let Some(registry) = env
-            .storage()
-            .instance()
             .get::<DataKey, Address>(&DataKey::ReputationRegistry)
         {
             for i in 0..final_members.len() {
@@ -1269,868 +1413,6 @@ fn trigger_payout_internal(env: &Env, round: u32) -> Result<(), CircleError> {
                     );
                     if matches!(res, Ok(Ok(_))) {
                         graduated = true;
-                    }
-                }
-            }
-        } else {
-        for i in 0..final_members.len() {
-            let m = final_members.get(i).ok_or(CircleError::NotInitialized)?;
-            if m.status == MEMBER_ACTIVE {
-                scoring::record_circle_completion(env, &m.address);
-            }
-        }
-    }
-        // #351: emit CircleGraduated event.
-        env.events().publish(
-            (env.current_contract_address(), symbol_short!("graduate")),
-            CircleGraduated {
-                circle_id: env.current_contract_address(),
-                member_count: circle.member_count,
-                total_payouts: circle.total_payouts,
-                boost_applied: graduated,
-            },
-        );
-    }
-    Ok(())
-}
-/// Submits a bid for auction-based payout rounds.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `bidder`: Address placing the bid
-/// - `discount_bips`: Discount rate in basis points (0-10000, where 10000 = 100%)
-/// - `round`: Round number (must match circle's current_round)
-///
-/// # Returns
-/// - `Ok(())` on successful bid placement
-/// - `Err(CircleError::ContractPaused)` if the contract is paused
-/// - `Err(CircleError::NotActive)` if reentrancy guard fails
-/// - `Err(CircleError::InvalidPayoutType)` if circle's payout_type is not PAYOUT_AUCTION
-/// - `Err(CircleError::InvalidBid)` if discount_bips > 10000
-/// - `Err(CircleError::RoundNotCurrent)` if provided round does not match current_round
-/// - `Err(CircleError::AlreadyBidded)` if bidder has already placed a bid for this round
-/// - `Err(CircleError::VecAccessError)` if vector access fails
-///
-/// # Authorization
-/// Requires authentication from the `bidder` address.
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn auction_bid(
-    env: &Env,
-    bidder: &Address,
-    discount_bips: u32,
-    round: u32,
-) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    bidder.require_auth();
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if circle.payout_type != PAYOUT_AUCTION {
-        return Err(CircleError::InvalidPayoutType);
-    }
-    if discount_bips > 10000 {
-        return Err(CircleError::InvalidBid);
-    }
-    if round != circle.current_round {
-        return Err(CircleError::RoundNotCurrent);
-    }
-    // A round configured for Dutch mode (init_dutch_auction) clears on the
-    // first dutch_auction_bid() call at whatever price has decayed to — it
-    // does not accept ordinary English (highest-discount) bids, since the
-    // two clearing mechanisms are mutually exclusive per round.
-    if env
-        .storage()
-        .persistent()
-        .get::<DataKey, DutchAuctionConfig>(&DataKey::DutchAuction(round))
-        .is_some()
-    {
-        return Err(CircleError::InvalidPayoutType);
-    }
-    let mut bids: Vec<AuctionBid> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Bids)
-        .unwrap_or_else(|| Vec::new(env));
-    for i in 0..bids.len() {
-        let b = bids.get(i).ok_or(CircleError::VecAccessError)?;
-        if b.bidder == *bidder && b.round == round {
-            return Err(CircleError::AlreadyBidded);
-        }
-    }
-    let deposit = circle.contribution_amount;
-    if deposit > 0 {
-        let token_client = soroban_sdk::token::Client::new(env, &circle.token);
-        token_client.transfer(bidder, &circle.id, &deposit);
-    }
-    bids.push_back(AuctionBid {
-        bidder: bidder.clone(),
-        discount_bips,
-        round,
-        timestamp: env.ledger().timestamp(),
-        deposit,
-    });
-    env.storage().persistent().set(&DataKey::Bids, &bids);
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("bid")),
-        AuctionBidPlaced {
-            bidder: bidder.clone(),
-            discount_bips,
-            round,
-        },
-    );
-    Ok(())
-}
-
-/// Hard cap on losing-bid refunds performed in one invocation (#436).
-/// Callers pass a smaller `limit`; anything above this is clamped so a
-/// single transaction cannot walk an unbounded bidder list.
-pub const LOSER_REFUND_BATCH_CAP: u32 = 20;
-
-/// Refunds up to `limit` losing bidders for a resolved auction round.
-///
-/// Returns how many losing bids are still unpaid. When the return value is
-/// greater than zero, call again (a continuation) until it returns zero.
-/// The winner's deposit stays in the circle; only non-winners for `round`
-/// are paid back, each at most once.
-pub fn refund_losing_bids(
-    env: &Env,
-    caller: &Address,
-    round: u32,
-    limit: u32,
-) -> Result<u32, CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    caller.require_auth();
-    if limit == 0 {
-        return Err(CircleError::InvalidAmount);
-    }
-    let winner: Address = env
-        .storage()
-        .persistent()
-        .get(&DataKey::AuctionWinner(round))
-        .ok_or(CircleError::AuctionNotResolved)?;
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    let cap = if limit > LOSER_REFUND_BATCH_CAP {
-        LOSER_REFUND_BATCH_CAP
-    } else {
-        limit
-    };
-    let bids: Vec<AuctionBid> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Bids)
-        .unwrap_or_else(|| Vec::new(env));
-    let token_client = soroban_sdk::token::Client::new(env, &circle.token);
-    let mut kept: Vec<AuctionBid> = Vec::new(env);
-    let mut refunded: u32 = 0;
-    let mut remaining: u32 = 0;
-    for i in 0..bids.len() {
-        let bid = bids.get(i).ok_or(CircleError::VecAccessError)?;
-        let is_loser = bid.round == round && bid.bidder != winner;
-        if is_loser && refunded < cap {
-            if bid.deposit > 0 {
-                token_client.transfer(&circle.id, &bid.bidder, &bid.deposit);
-            }
-            env.events().publish(
-                (env.current_contract_address(), symbol_short!("refund")),
-                AuctionLoserRefunded {
-                    bidder: bid.bidder.clone(),
-                    round,
-                    amount: bid.deposit,
-                },
-            );
-            refunded = refunded.checked_add(1).ok_or(CircleError::InvalidAmount)?;
-        } else {
-            if is_loser {
-                remaining = remaining.checked_add(1).ok_or(CircleError::InvalidAmount)?;
-            }
-            kept.push_back(bid);
-        }
-    }
-    env.storage().persistent().set(&DataKey::Bids, &kept);
-    Ok(remaining)
-}
-
-/// Checks the Dutch auction parameters: `start_bips` at most 10000, `floor_bips`
-/// not above `start_bips`, and non-zero decay and expiry.
-fn validate_dutch_config(
-    start_bips: u32,
-    floor_bips: u32,
-    decay_bips_per_ledger: u32,
-    expiry_ledgers: u32,
-) -> Result<(), CircleError> {
-    if start_bips > 10000
-        || floor_bips > start_bips
-        || decay_bips_per_ledger == 0
-        || expiry_ledgers == 0
-    {
-        return Err(CircleError::InvalidDutchConfig);
-    }
-    Ok(())
-}
-
-/// Fails with `AlreadyBidded` if any bid has been recorded for `round`.
-fn ensure_no_bids_in_round(env: &Env, round: u32) -> Result<(), CircleError> {
-    let bids: Vec<AuctionBid> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Bids)
-        .unwrap_or_else(|| Vec::new(env));
-    for i in 0..bids.len() {
-        let b = bids.get(i).ok_or(CircleError::VecAccessError)?;
-        if b.round == round {
-            return Err(CircleError::AlreadyBidded);
-        }
-    }
-    Ok(())
-}
-
-/// Configures round `round`'s auction to clear via Dutch (decaying-price)
-/// mode instead of the default English (highest-bid) mode. Organizer-only.
-/// The price (`discount_bips`) starts at `start_bips` and decays linearly by
-/// `decay_bips_per_ledger` per elapsed ledger down to a floor of
-/// `floor_bips`; the first `dutch_auction_bid` call clears at whichever
-/// price has decayed to by then. If no bid lands within `expiry_ledgers`
-/// ledgers of this call, the auction expires unclaimed (see
-/// `dutch_auction_bid`'s `DutchAuctionExpired`).
-pub fn init_dutch_auction(
-    env: &Env,
-    caller: &Address,
-    round: u32,
-    start_bips: u32,
-    floor_bips: u32,
-    decay_bips_per_ledger: u32,
-    expiry_ledgers: u32,
-) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    caller.require_auth();
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if *caller != circle.organizer {
-        return Err(CircleError::NotOrganizer);
-    }
-    if circle.payout_type != PAYOUT_AUCTION {
-        return Err(CircleError::InvalidPayoutType);
-    }
-    if round != circle.current_round {
-        return Err(CircleError::RoundNotCurrent);
-    }
-    validate_dutch_config(start_bips, floor_bips, decay_bips_per_ledger, expiry_ledgers)?;
-    ensure_no_bids_in_round(env, round)?;
-    env.storage().persistent().set(
-        &DataKey::DutchAuction(round),
-        &DutchAuctionConfig {
-            round,
-            start_bips,
-            floor_bips,
-            decay_bips_per_ledger,
-            start_ledger: env.ledger().sequence(),
-            expiry_ledgers,
-            resolved: false,
-        },
-    );
-    Ok(())
-}
-
-/// Returns the current decayed clearing price (in bips) for round `round`'s
-/// Dutch auction, and whether it has expired unclaimed.
-pub fn dutch_auction_price(env: &Env, round: u32) -> Result<(u32, bool), CircleError> {
-    let config: DutchAuctionConfig = env
-        .storage()
-        .persistent()
-        .get(&DataKey::DutchAuction(round))
-        .ok_or(CircleError::DutchAuctionNotConfigured)?;
-    let elapsed = env.ledger().sequence().saturating_sub(config.start_ledger);
-    let decayed = config
-        .start_bips
-        .saturating_sub(config.decay_bips_per_ledger.saturating_mul(elapsed));
-    let price = decayed.max(config.floor_bips);
-    let expired = !config.resolved && elapsed >= config.expiry_ledgers;
-    Ok((price, expired))
-}
-
-/// Places the clearing bid for round `round`'s Dutch auction at whatever
-/// price has decayed to by the current ledger. The first caller wins — there
-/// is no higher-bid competition in Dutch mode, since the decaying price
-/// itself is the mechanism that finds a clearing price.
-///
-/// Returns the `discount_bips` the auction cleared at.
-pub fn dutch_auction_bid(env: &Env, bidder: &Address, round: u32) -> Result<u32, CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    bidder.require_auth();
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if round != circle.current_round {
-        return Err(CircleError::RoundNotCurrent);
-    }
-    let mut config: DutchAuctionConfig = env
-        .storage()
-        .persistent()
-        .get(&DataKey::DutchAuction(round))
-        .ok_or(CircleError::DutchAuctionNotConfigured)?;
-    if config.resolved {
-        return Err(CircleError::AuctionAlreadyResolved);
-    }
-    let elapsed = env.ledger().sequence().saturating_sub(config.start_ledger);
-    if elapsed >= config.expiry_ledgers {
-        return Err(CircleError::DutchAuctionExpired);
-    }
-    let decayed = config
-        .start_bips
-        .saturating_sub(config.decay_bips_per_ledger.saturating_mul(elapsed));
-    let clearing_bips = decayed.max(config.floor_bips);
-
-    let mut bids: Vec<AuctionBid> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Bids)
-        .unwrap_or_else(|| Vec::new(env));
-    bids.push_back(AuctionBid {
-        bidder: bidder.clone(),
-        discount_bips: clearing_bips,
-        round,
-        timestamp: env.ledger().timestamp(),
-        deposit: 0,
-    });
-    env.storage().persistent().set(&DataKey::Bids, &bids);
-
-    config.resolved = true;
-    env.storage()
-        .persistent()
-        .set(&DataKey::DutchAuction(round), &config);
-
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("bid")),
-        AuctionBidPlaced {
-            bidder: bidder.clone(),
-            discount_bips: clearing_bips,
-            round,
-        },
-    );
-    Ok(clearing_bips)
-}
-
-/// Casts a vote for a payout recipient in vote-based payout rounds.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `voter`: Address casting the vote (must be an active member)
-/// - `vote_for`: Address being voted for as payout recipient
-/// - `round`: Round number (must match circle's current_round)
-///
-/// # Returns
-/// - `Ok(())` on successful vote
-/// - `Err(CircleError::ContractPaused)` if the contract is paused
-/// - `Err(CircleError::NotActive)` if reentrancy guard fails
-/// - `Err(CircleError::InvalidPayoutType)` if circle's payout_type is not PAYOUT_VOTE
-/// - `Err(CircleError::RoundNotCurrent)` if provided round does not match current_round
-/// - `Err(CircleError::NotMember)` if voter is not a member
-/// - `Err(CircleError::InvalidMemberStatus)` if voter's status is not ACTIVE
-/// - `Err(CircleError::AlreadyVoted)` if voter has already voted for this round
-/// - `Err(CircleError::VecAccessError)` if vector access fails
-///
-/// # Authorization
-/// Requires authentication from the `voter` address.
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn vote_payout(
-    env: &Env,
-    voter: &Address,
-    vote_for: &Address,
-    round: u32,
-) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    voter.require_auth();
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if circle.payout_type != PAYOUT_VOTE {
-        return Err(CircleError::InvalidPayoutType);
-    }
-    if round != circle.current_round {
-        return Err(CircleError::RoundNotCurrent);
-    }
-    let members: Vec<Member> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Members)
-        .ok_or(CircleError::NotInitialized)?;
-    let mut is_member = false;
-    let mut is_vote_for_member = false;
-    for i in 0..members.len() {
-        let m = members.get(i).ok_or(CircleError::VecAccessError)?;
-        if m.address == *voter {
-            if m.status != MEMBER_ACTIVE {
-                return Err(CircleError::InvalidMemberStatus);
-            }
-            is_member = true;
-        }
-        if m.address == *vote_for {
-            if m.status == MEMBER_ACTIVE {
-                is_vote_for_member = true;
-            }
-        }
-    }
-    if !is_member || !is_vote_for_member {
-        return Err(CircleError::NotMember);
-    }
-    let mut votes: Vec<VoteEntry> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Votes)
-        .unwrap_or_else(|| Vec::new(env));
-    for i in 0..votes.len() {
-        let v = votes.get(i).ok_or(CircleError::VecAccessError)?;
-        if v.voter == *voter && v.round == round {
-            return Err(CircleError::AlreadyVoted);
-        }
-    }
-    votes.push_back(VoteEntry {
-        voter: voter.clone(),
-        vote_for: vote_for.clone(),
-        round,
-        timestamp: env.ledger().timestamp(),
-    });
-    env.storage().persistent().set(&DataKey::Votes, &votes);
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("vote")),
-        VoteCast {
-            voter: voter.clone(),
-            vote_for: vote_for.clone(),
-            round,
-        },
-    );
-    Ok(())
-}
-/// Allows a member to exit the circle with an early withdrawal penalty.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `member`: Address of the member exiting
-///
-/// # Returns
-/// - `Ok(())` on successful exit
-/// - `Err(CircleError::ContractPaused)` if the contract is paused
-/// - `Err(CircleError::NotActive)` if reentrancy guard fails or circle status is COMPLETED
-/// - `Err(CircleError::InvalidMemberStatus)` if member's status is not ACTIVE
-/// - `Err(CircleError::InvalidAmount)` if penalty calculation fails
-/// - `Err(CircleError::VecAccessError)` if vector access fails
-///
-/// # Authorization
-/// Requires authentication from the `member` address.
-///
-/// # Notes
-/// - 5% penalty is calculated on total contributions made
-/// - Member's collateral is returned if configured
-/// - Member status is set to MEMBER_EXITED
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn exit(env: &Env, member: &Address) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    member.require_auth();
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if circle.status == STATUS_COMPLETED {
-        return Err(CircleError::NotActive);
-    }
-    let mut members: Vec<Member> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Members)
-        .ok_or(CircleError::NotInitialized)?;
-    let mut penalty: i128 = 0;
-    for i in 0..members.len() {
-        let mut m = members.get(i).ok_or(CircleError::VecAccessError)?;
-        if m.address == *member {
-            if m.status != MEMBER_ACTIVE {
-                return Err(CircleError::InvalidMemberStatus);
-            }
-            let contributions: Vec<Contribution> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::Contributions)
-                .unwrap_or_else(|| Vec::new(env));
-            let mut ctotal: i128 = 0;
-            for j in 0..contributions.len() {
-                let c = contributions.get(j).ok_or(CircleError::VecAccessError)?;
-                if c.member == *member {
-                    ctotal =
-                        math::safe_add(ctotal, c.amount).map_err(|_| CircleError::InvalidAmount)?;
-                }
-            }
-            penalty =
-                math::calculate_percentage(ctotal, 500).map_err(|_| CircleError::InvalidAmount)?;
-            m.status = MEMBER_EXITED;
-            m.exited_at = env.ledger().timestamp();
-            members.set(i, m);
-        }
-    }
-    env.storage().persistent().set(&DataKey::Members, &members);
-    // #406: Update O(1) member status lookup
-    env.storage()
-        .persistent()
-        .set(&DataKey::MemberStatus(member.clone()), &MEMBER_EXITED);
-    if circle.collateral_amount > 0 {
-        let token_client = soroban_sdk::token::Client::new(env, &circle.token);
-        token_client.transfer(&circle.id, member, &circle.collateral_amount);
-    }
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("exited")),
-        MemberExited {
-            member: member.clone(),
-            penalty,
-        },
-    );
-    Ok(())
-}
-/// Reports a member for late payment and increments their strike count.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `reporter`: Address reporting the late payment
-/// - `late_member`: Address of the member being reported
-/// - `round`: Round number for the late payment
-///
-/// # Returns
-/// - `Ok(())` on successful report
-/// - `Err(CircleError::ContractPaused)` if the contract is paused
-/// - `Err(CircleError::NotActive)` if reentrancy guard fails or circle status is not ACTIVE
-/// - `Err(CircleError::NotMember)` if late_member has no late contribution for the specified round
-/// - `Err(CircleError::VecAccessError)` if vector access fails
-///
-/// # Authorization
-/// Requires authentication from the `reporter` address.
-///
-/// # Notes
-/// - Member must have a contribution marked as not on_time for the specified round
-/// - The strike is recorded against `round` (#503), so the member cannot
-///   re-enter the round they were reported for
-/// - If strikes >= max_strikes, member status is set to MEMBER_DEFAULTED
-/// - Default event is published when member is defaulted
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn report_late(
-    env: &Env,
-    reporter: &Address,
-    late_member: &Address,
-    round: u32,
-) -> Result<(), CircleError> {
-    reporter.require_auth();
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if circle.status != STATUS_ACTIVE {
-        return Err(CircleError::NotActive);
-    }
-    let contributions: Vec<Contribution> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Contributions)
-        .unwrap_or_else(|| Vec::new(env));
-    let mut found = false;
-    for i in 0..contributions.len() {
-        let c = contributions.get(i).ok_or(CircleError::VecAccessError)?;
-        if c.member == *late_member && c.round == round && !c.on_time {
-            found = true;
-        }
-    }
-    if !found {
-        return Err(CircleError::NotMember);
-    }
-    let mut members: Vec<Member> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Members)
-        .ok_or(CircleError::NotInitialized)?;
-    for i in 0..members.len() {
-        let mut m = members.get(i).ok_or(CircleError::VecAccessError)?;
-        if m.address == *late_member {
-            m.strikes = m.strikes.wrapping_add(1);
-            m.strikes = m.strikes.checked_add(1).ok_or(CircleError::InvalidAmount)?;
-            // #503: the strike belongs to the round it was reported for, so
-            // the member cannot re-enter that round afterwards.
-            record_round_strike(env, round, &m.address);
-            if m.strikes >= circle.max_strikes {
-                m.status = MEMBER_DEFAULTED;
-                scoring::record_default(env, &m.address);
-                // #406: Update O(1) member status lookup
-                env.storage()
-                    .persistent()
-                    .set(&DataKey::MemberStatus(late_member.clone()), &MEMBER_DEFAULTED);
-                env.events().publish(
-                    (env.current_contract_address(), symbol_short!("default")),
-                    MemberDefaulted {
-                        member: late_member.clone(),
-                        strikes: m.strikes,
-                    },
-                );
-            }
-            members.set(i, m);
-        }
-    }
-    env.storage().persistent().set(&DataKey::Members, &members);
-    Ok(())
-}
-/// Cancels a pending circle before it starts and refunds any collected collateral.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `caller`: Address of the organizer requesting cancellation
-///
-/// # Returns
-/// - `Ok(())` on successful cancellation
-/// - `Err(CircleError::ContractPaused)` if the contract is paused
-/// - `Err(CircleError::NotActive)` if circle is not in pending status or reentrancy guard fails
-/// - `Err(CircleError::NotOrganizer)` if caller is not the circle organizer
-///
-/// # Authorization
-/// Requires authentication from the organizer `caller`.
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn cancel_circle(env: &Env, caller: &Address) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    caller.require_auth();
-
-    let mut circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-
-    if *caller != circle.organizer {
-        return Err(CircleError::NotOrganizer);
-    }
-
-    if circle.status != STATUS_PENDING {
-        return Err(CircleError::NotActive);
-    }
-
-    let members: Vec<Member> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Members)
-        .ok_or(CircleError::NotInitialized)?;
-
-    if circle.collateral_amount > 0 {
-        let token_client = soroban_sdk::token::Client::new(env, &circle.token);
-        for i in 0..members.len() {
-            let m = members.get(i).ok_or(CircleError::VecAccessError)?;
-            if m.status == MEMBER_ACTIVE {
-                token_client.transfer(&circle.id, &m.address, &circle.collateral_amount);
-            }
-        }
-    }
-
-    circle.status = STATUS_CANCELLED;
-    env.storage().instance().set(&DataKey::Circle, &circle);
-
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("cancel")),
-        CircleCancelled {
-            circle_id: circle.id.clone(),
-            cancelled_by: caller.clone(),
-            cancelled_at: env.ledger().timestamp(),
-        },
-    );
-
-    Ok(())
-}
-
-/// Cancels the circle. Delegates to `cancel_circle`; see it for
-/// authorization and refund behaviour.
-pub fn cancel(env: &Env, caller: &Address) -> Result<(), CircleError> {
-    cancel_circle(env, caller)
-}
-
-/// Raises a dispute against the circle, pausing all operations until resolved.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `member`: Address raising the dispute
-/// - `evidence_hash`: Hash of evidence supporting the dispute
-///
-/// # Returns
-/// - `Ok(())` on successful dispute creation
-/// - `Err(CircleError::ContractPaused)` if the contract is paused
-/// - `Err(CircleError::NotActive)` if reentrancy guard fails
-/// - `Err(CircleError::DisputeAlreadyRaised)` if circle status is already DISPUTED or a dispute entry exists
-///
-/// # Authorization
-/// Requires authentication from the `member` address.
-///
-/// # Notes
-/// - Circle status is immediately set to STATUS_DISPUTED
-/// - Dispute entry is stored with timestamp and evidence hash
-/// - All circle operations are blocked until dispute is resolved
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn raise_dispute(
-    env: &Env,
-    member: &Address,
-    evidence_hash: &BytesN<32>,
-) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    member.require_auth();
-    let mut circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    if circle.status == STATUS_DISPUTED {
-        return Err(CircleError::DisputeAlreadyRaised);
-    }
-    if circle.status == STATUS_COMPLETED || circle.status == STATUS_CANCELLED {
-        return Err(CircleError::NotActive);
-    }
-    if env
-        .storage()
-        .persistent()
-        .get::<DataKey, DisputeEntry>(&DataKey::Dispute)
-        .is_some()
-    {
-        return Err(CircleError::DisputeAlreadyRaised);
-    }
-    circle.status = STATUS_DISPUTED;
-    env.storage().instance().set(&DataKey::Circle, &circle);
-    env.storage().persistent().set(
-        &DataKey::Dispute,
-        &DisputeEntry {
-            raised_by: member.clone(),
-            evidence_hash: evidence_hash.clone(),
-            raised_at: env.ledger().timestamp(),
-            resolved_at: 0,
-            resolution: 0,
-            resolved_by: env.current_contract_address(),
-        },
-    );
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("disputed")),
-        DisputeRaised {
-            member: member.clone(),
-            evidence_hash: evidence_hash.clone(),
-        },
-    );
-    Ok(())
-}
-
-/// Raises a dispute from `member` with `evidence_hash`. Delegates to
-/// `raise_dispute`; see it for the checks applied.
-pub fn dispute(env: &Env, member: &Address, evidence_hash: &BytesN<32>) -> Result<(), CircleError> {
-    raise_dispute(env, member, evidence_hash)
-}
-/// Resolves an active dispute and restores circle to ACTIVE status.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `admin`: Admin address resolving the dispute
-/// - `resolution`: Resolution type (1=DISMISS, 2=PENALIZE, 3=FORCE_PAYOUT)
-///
-/// # Returns
-/// - `Ok(())` on successful resolution
-/// - `Err(CircleError::Unauthorized)` if caller is not the admin
-/// - `Err(CircleError::NoActiveDispute)` if no dispute entry exists
-/// - `Err(CircleError::InvalidAmount)` if resolution value is invalid
-///
-/// # Authorization
-/// Requires authentication from the admin address and admin must match stored admin.
-///
-/// # Notes
-/// - Circle status is restored to STATUS_ACTIVE after resolution
-/// - Resolution and timestamp are recorded in the dispute entry
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn resolve_dispute(env: &Env, admin: &Address, resolution: u32) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let s: Address = env
-        .storage()
-        .instance()
-        .get(&DataKey::Admin)
-        .ok_or(CircleError::NotInitialized)?;
-    if admin != &s {
-        return Err(CircleError::Unauthorized);
-    }
-    admin.require_auth();
-    let mut circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    let mut dispute: DisputeEntry = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Dispute)
-        .ok_or(CircleError::NoActiveDispute)?;
-    if resolution > RESOLVE_REFUND {
-        return Err(CircleError::InvalidAmount);
-    }
-    let outcome_code = resolution;
-    match resolution {
-        RESOLVE_DISMISS | RESOLVE_FORCE_PAYOUT => {
-            circle.status = STATUS_ACTIVE;
-        }
-        RESOLVE_PENALIZE => {
-            circle.status = STATUS_ACTIVE;
-            if circle.collateral_amount > 0 {
-                let token_address = circle.token.clone();
-                let token_client = soroban_sdk::token::Client::new(env, &token_address);
-                if let Some(treasury) = env
-                    .storage()
-                    .instance()
-                    .get::<DataKey, Address>(&DataKey::Treasury)
-                {
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &treasury,
-                        &circle.collateral_amount,
-                    );
-                }
-            }
-            let mut members: Vec<Member> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::Members)
-                .unwrap_or_else(|| Vec::new(env));
-            for i in 0..members.len() {
-                if let Some(mut m) = members.get(i) {
-                    if m.address == dispute.raised_by {
-                        m.strikes = m.strikes.saturating_add(1);
-                        m.status = MEMBER_DEFAULTED;
-                        members.set(i, m);
-                        break;
                     }
                 }
             }
@@ -2229,14 +1511,9 @@ pub fn get_status(env: &Env) -> Circle {
             total_fees: 0,
             slug: soroban_sdk::String::from_str(env, ""),
             health_score: 100,
-            max_withdrawal_per_tx: 0,
-            daily_withdrawal_limit: 0,
-            min_duration_seconds: 0,
         })
 }
 
-/// Returns the most recent dispute resolution record, or `None` if no
-/// dispute has been resolved.
 pub fn get_dispute_resolution(env: &Env) -> Option<DisputeResolutionRecord> {
     env.storage().persistent().get(&DataKey::DisputeResolution)
 }
@@ -2288,11 +1565,151 @@ pub fn get_contributions(
                 if count >= start && count < end {
                     out.push_back(c);
                 }
-                count = count.saturating_add(1);
+                count += 1;
             }
         }
     }
     out
+}
+/// Calculates the potential payout amount for a member in the current round.
+///
+/// # Parameters
+/// - `env`: Contract execution environment
+/// - `member`: Address of the member to query
+///
+/// # Returns
+/// - `Some(amount)` if the member is eligible for payout in the current round
+/// - `None` if circle is not ACTIVE, member is not eligible, or calculation fails
+///
+/// # Notes
+/// - Calculation is based on payout type (FIXED, RANDOM, AUCTION, or VOTE)
+/// - For FIXED: member must be at the round's rotation position
+/// - For RANDOM: any active member can receive
+/// - For AUCTION: member must have winning bid
+/// - For VOTE: member must have most votes
+///
+/// # Panics
+/// Never panics. Returns None on any error or ineligibility.
+pub fn get_pending_payout(env: &Env, member: &Address) -> Option<i128> {
+    let circle: Circle = match env.storage().instance().get(&DataKey::Circle) {
+        Some(c) => c,
+        None => return None,
+    };
+    if circle.status != STATUS_ACTIVE {
+        return None;
+    }
+    let pool = match math::safe_mul(circle.contribution_amount, circle.member_count as i128) {
+        Ok(p) => p,
+        Err(_) => return None,
+    };
+    let (net, _) = match math::apply_fee(pool, 0) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let round = circle.current_round;
+    let members: Vec<Member> = match env.storage().persistent().get(&DataKey::Members) {
+        Some(m) => m,
+        None => return None,
+    };
+    match circle.payout_type {
+        PAYOUT_FIXED => {
+            let pos = round % circle.max_members;
+            if (circle.payout_bitmap & (1u128 << pos)) != 0 {
+                return None;
+            }
+            for i in 0..members.len() {
+                if let Some(m) = members.get(i) {
+                    if m.address == *member && m.position == pos && m.status == MEMBER_ACTIVE {
+                        return Some(net);
+                    }
+                }
+            }
+            None
+        }
+        PAYOUT_RANDOM => {
+            for i in 0..members.len() {
+                if let Some(m) = members.get(i) {
+                    if m.address == *member && m.status == MEMBER_ACTIVE {
+                        if (circle.payout_bitmap & (1u128 << m.position)) != 0 {
+                            return None;
+                        }
+                        return Some(net);
+                    }
+                }
+            }
+            None
+        }
+        PAYOUT_AUCTION => {
+            let bids: Vec<AuctionBid> = match env.storage().persistent().get(&DataKey::Bids) {
+                Some(b) => b,
+                None => return None,
+            };
+            let mut min_bps: u32 = 10001;
+            for i in 0..bids.len() {
+                if let Some(b) = bids.get(i) {
+                    if b.round == round && b.discount_bips < min_bps {
+                        min_bps = b.discount_bips;
+                    }
+                }
+            }
+            if min_bps > 10000 {
+                return None;
+            }
+            let mut winner: Option<Address> = None;
+            for i in 0..bids.len() {
+                if let Some(b) = bids.get(i) {
+                    if b.round == round && b.discount_bips == min_bps {
+                        winner = Some(b.bidder.clone());
+                        break;
+                    }
+                }
+            }
+            match winner {
+                Some(w) => {
+                    if w == *member {
+                        Some(net)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        }
+        PAYOUT_VOTE => {
+            let votes: Vec<VoteEntry> = match env.storage().persistent().get(&DataKey::Votes) {
+                Some(v) => v,
+                None => return None,
+            };
+            let mut tally: Map<Address, u32> = Map::new(env);
+            for i in 0..votes.len() {
+                if let Some(v) = votes.get(i) {
+                    if v.round == round {
+                        let c = tally.get(v.vote_for.clone()).unwrap_or(0);
+                        tally.set(v.vote_for.clone(), c + 1);
+                    }
+                }
+            }
+            let mut best_addr: Option<Address> = None;
+            let mut best_count: u32 = 0;
+            for (addr, count) in tally.iter() {
+                if count > best_count {
+                    best_count = count;
+                    best_addr = Some(addr);
+                }
+            }
+            match best_addr {
+                Some(a) => {
+                    if a == *member {
+                        Some(net)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    }
 }
 /// Pauses the circle, preventing all state-mutating operations.
 ///
@@ -2389,8 +1806,16 @@ pub fn batch_invite(
         .persistent()
         .get(&DataKey::Members)
         .unwrap_or_else(|| Vec::new(env));
+    let allow_organizer: bool = env
+        .storage()
+        .instance()
+        .get(&DataKey::AllowOrganizerJoin)
+        .unwrap_or(false);
     for mi in 0..members.len() {
         let member = members.get(mi).ok_or(CircleError::VecAccessError)?;
+        if member == circle.organizer && !allow_organizer {
+            return Err(CircleError::OrganizerCannotJoin);
+        }
         let score = scoring::get_score(env, &member);
         if score < circle.min_moi_score {
             return Err(CircleError::InsufficientMoiScore);
@@ -2424,14 +1849,6 @@ pub fn batch_invite(
     env.storage()
         .persistent()
         .set(&DataKey::Members, &members_vec);
-    // #406: Record member status in persistent storage for O(1) lookup
-    for mi in 0..members.len() {
-        if let Some(m) = members.get(mi) {
-            env.storage()
-                .persistent()
-                .set(&DataKey::MemberStatus(m.clone()), &MEMBER_ACTIVE);
-        }
-    }
     let circle_status = circle.status;
     let member_count = members_vec.len() as u32;
     let max_members = circle.max_members;
@@ -2460,8 +1877,6 @@ pub fn batch_invite(
     }
     Ok(())
 }
-/// Pays `amounts[i]` to `recipients[i]` for `round` in one call.
-/// Blocked while the contract is paused and guarded against reentrancy.
 pub fn batch_payout(
     env: &Env,
     caller: &Address,
@@ -2540,55 +1955,24 @@ pub fn batch_payout(
         }
 
         // Calculate fee (#256)
-        let (net_amount, fee) = if fee_bps > 0 {
-            math::apply_fee(amount, fee_bps as i128).map_err(|_| CircleError::InvalidAmount)?
+        let fee = if fee_bps > 0 {
+            (amount * (fee_bps as i128)) / 10000
         } else {
-            (amount, 0)
-        };
-
-        // Transfer net amount to recipient
-        token_client.transfer(&circle.id, &recipient, &net_amount);
-
-        // Transfer fee to treasury if fee > 0
-        if fee > 0 {
-            let treasury: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::Treasury)
-                .ok_or(CircleError::NotInitialized)?;
-            token_client.transfer(&circle.id, &treasury, &fee);
-        }
-
-        payouts.push_back(PayoutRecipient {
-            recipient: recipient.clone(),
-            round,
-            amount: net_amount,
-            fee,
-            payout_type: circle.payout_type,
-            timestamp: now,
-        });
-        for j in 0..members.len() {
-            let mut member = members.get(j).ok_or(CircleError::VecAccessError)?;
-            if member.address == recipient {
-                member.total_received = math::safe_add(member.total_received, net_amount)
-                    .map_err(|_| CircleError::InvalidAmount)?;
-                members.set(j, member);
-                break;
+        for i in 0..final_members.len() {
+            let m = final_members.get(i).ok_or(CircleError::NotInitialized)?;
+            if m.status == MEMBER_ACTIVE {
+                scoring::record_circle_completion(env, &m.address);
             }
         }
+    }
+        // #351: emit CircleGraduated event.
         env.events().publish(
-            (env.current_contract_address(), symbol_short!("payout")),
-            PayoutExecuted {
-                recipient,
-                round,
-                amount,
-                // Was hardcoded to 0 even though `fee` was already computed
-                // above — under-reported every fee-bearing batch payout to
-                // event consumers/indexers even though the correct amount
-                // was (and still is) recorded in `PayoutRecipient` and
-                // actually transferred to the treasury.
-                fee,
-                payout_type: circle.payout_type,
+            (env.current_contract_address(), symbol_short!("graduate")),
+            CircleGraduated {
+                circle_id: env.current_contract_address(),
+                member_count: circle.member_count,
+                total_payouts: circle.total_payouts,
+                boost_applied: graduated,
             },
         );
     }
@@ -2597,9 +1981,6 @@ pub fn batch_payout(
     env.storage().persistent().set(&DataKey::Members, &members);
     Ok(())
 }
-/// Registers `referrer` as the referrer of `referred`, with a bonus of
-/// `bonus_pct` basis points. The referrer must authorize. Self-referral and
-/// a bonus above 10000 bps are rejected.
 pub fn register_referral(
     env: &Env,
     referrer: &Address,
@@ -2644,16 +2025,9 @@ pub fn register_referral(
     );
     Ok(())
 }
-/// Transfers the referral bonus owed to `referrer` from the circle balance.
-/// The referrer must authorize. Guarded against reentrancy.
 pub fn claim_referral_bonus(env: &Env, referrer: &Address) -> Result<(), CircleError> {
     pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    // #323: this path performs a token `transfer`, so it takes the same guard
-    // as every other mutating entry point.
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::ReentrantCall)?;
-    // The payout target must authorise the transfer. Without this any caller
-    // could name an arbitrary `referrer` and sweep the circle's whole balance.
-    referrer.require_auth();
+    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
     let token_address: Address = if let Some(t) = env.storage().instance().get(&DataKey::Token) {
         t
     } else {
@@ -2672,8 +2046,6 @@ pub fn claim_referral_bonus(env: &Env, referrer: &Address) -> Result<(), CircleE
     token_client.transfer(&env.current_contract_address(), referrer, &contract_balance);
     Ok(())
 }
-/// Records that `member` contributed in `round`, extending or starting their
-/// streak. Performs no authorization check; callers must do so.
 pub fn update_streak_internal(env: &Env, member: &Address, round: u32) -> Result<(), CircleError> {
     let mut streaks: Vec<Streak> = env
         .storage()
@@ -2692,13 +2064,13 @@ pub fn update_streak_internal(env: &Env, member: &Address, round: u32) -> Result
                     s.longest_streak = 1;
                 }
                 s.last_round = round;
-            } else if s.last_round.checked_add(1) == Some(round) {
-                s.current_streak = s.current_streak.saturating_add(1);
+            } else if round == s.last_round + 1 {
+                s.current_streak += 1;
                 if s.current_streak > s.longest_streak {
                     s.longest_streak = s.current_streak;
                 }
                 s.last_round = round;
-            } else if round > s.last_round.saturating_add(1) {
+            } else if round > s.last_round + 1 {
                 s.current_streak = 1;
                 s.last_round = round;
             }
@@ -2718,21 +2090,14 @@ pub fn update_streak_internal(env: &Env, member: &Address, round: u32) -> Result
     Ok(())
 }
 
-/// Records a contribution by `member` in `round`. The member must authorize,
-/// and the call is blocked while the contract is paused.
 pub fn update_streak(env: &Env, member: &Address, round: u32) -> Result<(), CircleError> {
     pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     member.require_auth();
     update_streak_internal(env, member, round)
 }
 
-/// Transfers the streak bonus owed to `member`. The member must authorize.
-/// Guarded against reentrancy.
 pub fn claim_streak_bonus(env: &Env, member: &Address) -> Result<(), CircleError> {
     pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    // #323: this path performs a token `transfer`, so it takes the same guard
-    // as every other mutating entry point.
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::ReentrantCall)?;
     member.require_auth();
     let token_address: Address = if let Some(t) = env.storage().instance().get(&DataKey::Token) {
         t
@@ -2752,22 +2117,18 @@ pub fn claim_streak_bonus(env: &Env, member: &Address) -> Result<(), CircleError
     token_client.transfer(&env.current_contract_address(), member, &contract_balance);
     Ok(())
 }
-/// Returns all referral records. Empty if none exist.
 pub fn get_referrals(env: &Env) -> Vec<Referral> {
     env.storage()
         .persistent()
         .get(&DataKey::Referrals)
         .unwrap_or_else(|| Vec::new(env))
 }
-/// Returns the streak records for all members. Empty if none exist.
 pub fn get_streaks(env: &Env) -> Vec<Streak> {
     env.storage()
         .persistent()
         .get(&DataKey::Streaks)
         .unwrap_or_else(|| Vec::new(env))
 }
-/// Returns the streak record for `member`, or a zeroed record for `member`
-/// if none exists.
 pub fn get_member_streak(env: &Env, member: &Address) -> Streak {
     let streaks: Vec<Streak> = env
         .storage()
@@ -2789,14 +2150,11 @@ pub fn get_member_streak(env: &Env, member: &Address) -> Streak {
     }
 }
 // Closes #201: set_reputation_registry correctly writes to DataKey::ReputationRegistry
-/// Sets the reputation registry that circles report to. Admin only; rejected
-/// while the contract is paused. Requires the admin's authorization.
 pub fn set_reputation_registry(
     env: &Env,
     admin: &Address,
     registry: &Address,
 ) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -2811,62 +2169,10 @@ pub fn set_reputation_registry(
         .set(&DataKey::ReputationRegistry, registry);
     Ok(())
 }
-/// Returns the reputation registry this circle reports to, if configured.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-///
-/// # Returns
-/// - `Some(Address)` with the configured reputation registry
-/// - `None` if no registry has been configured
-///
-/// # Authorization
-/// None. Read-only and callable by anyone.
-///
-/// # Storage
-/// Reads `DataKey::ReputationRegistry` from instance storage.
-///
-/// # Events
-/// None.
-///
-/// # Errors
-/// None. Does not return a `CircleError` and does not check the paused state.
 pub fn get_reputation_registry(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::ReputationRegistry)
 }
-/// Sets the treasury address this circle routes fees to.
-///
-/// Only callable by the admin stored at initialization.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `admin`: Admin address, must match the stored admin
-/// - `treasury`: New treasury contract address (not validated)
-///
-/// # Returns
-/// - `Ok(())` on successful update
-/// - `Err(CircleError::ContractPaused)` if the circle is paused
-/// - `Err(CircleError::NotInitialized)` if no admin is stored
-/// - `Err(CircleError::Unauthorized)` if `admin` is not the stored admin
-///
-/// # Authorization
-/// Requires authentication from `admin`. The admin match is checked before
-/// `require_auth`, so a mismatched caller gets `Unauthorized`.
-///
-/// # Storage
-/// Reads `DataKey::Admin` and writes `DataKey::Treasury` in instance storage.
-///
-/// # Events
-/// None. No event is published.
-///
-/// # Notes
-/// Only the treasury is updated. Fee and reputation registry are unchanged.
-///
-/// # Panics
-/// A failed `require_auth` aborts the invocation instead of returning a
-/// `CircleError`.
 pub fn set_treasury(env: &Env, admin: &Address, treasury: &Address) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -2878,85 +2184,6 @@ pub fn set_treasury(env: &Env, admin: &Address, treasury: &Address) -> Result<()
     admin.require_auth();
     env.storage().instance().set(&DataKey::Treasury, treasury);
     Ok(())
-}
-
-/// The all-zero address, which is never a valid contract address.
-fn zero_address(env: &Env) -> Address {
-    Address::from_string(&soroban_sdk::String::from_str(
-        env,
-        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-    ))
-}
-
-/// Applies the protocol config pushed by the factory that deployed this circle.
-///
-/// Only callable by the factory recorded at construction, so an organizer
-/// cannot repoint the treasury or the reputation registry after the fact.
-///
-/// # Returns
-/// - `Err(CircleError::Unauthorized)` if caller is not the deploying factory
-/// - `Err(CircleError::ContractPaused)` if the circle is paused
-/// - `Err(CircleError::InvalidAmount)` if `fee_bps` > 10000, or either address
-///   is the all-zero address
-///
-/// # Authorization
-/// Requires authentication from the stored factory address.
-///
-/// # Notes
-/// Rejects the all-zero address for `treasury` and `reputation_registry`, which
-/// can never be a real contract and would strand fees or disable reputation.
-///
-/// # Panics
-/// Never panics. All errors are returned as typed CircleError variants.
-pub fn configure_from_factory(
-    env: &Env,
-    factory: &Address,
-    treasury: &Address,
-    reputation_registry: &Address,
-    fee_bps: u32,
-) -> Result<(), CircleError> {
-    factory.require_auth();
-    let stored_factory: Address = env
-        .storage()
-        .instance()
-        .get(&DataKey::Factory)
-        .ok_or(CircleError::NotInitialized)?;
-    if factory != &stored_factory {
-        return Err(CircleError::Unauthorized);
-    }
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let zero = zero_address(env);
-    if *treasury == zero || *reputation_registry == zero {
-        return Err(CircleError::InvalidAmount);
-    }
-    if fee_bps > 10_000 {
-        return Err(CircleError::InvalidAmount);
-    }
-    env.storage().instance().set(&DataKey::Treasury, treasury);
-    env.storage()
-        .instance()
-        .set(&DataKey::ReputationRegistry, reputation_registry);
-    env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("fcfg")),
-        FactoryConfigured {
-            factory: factory.clone(),
-            treasury: treasury.clone(),
-            reputation_registry: reputation_registry.clone(),
-            fee_bps,
-        },
-    );
-    Ok(())
-}
-
-/// Returns the treasury this circle routes fees to, if configured.
-pub fn get_treasury(env: &Env) -> Option<Address> {
-    env.storage().instance().get(&DataKey::Treasury)
-}
-
-/// Returns the fee this circle charges on payout, in basis points.
-pub fn get_fee_bps(env: &Env) -> u32 {
-    env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0)
 }
 /// Updates the token address used for contributions and payouts.
 ///
@@ -2976,7 +2203,6 @@ pub fn get_fee_bps(env: &Env) -> u32 {
 /// # Panics
 /// Never panics. All errors are returned as typed CircleError variants.
 pub fn set_token(env: &Env, admin: &Address, token: &Address) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -2985,7 +2211,6 @@ pub fn set_token(env: &Env, admin: &Address, token: &Address) -> Result<(), Circ
     if admin != &s {
         return Err(CircleError::Unauthorized);
     }
-    admin.require_auth();
     let mut circle: Circle = env
         .storage()
         .instance()
@@ -2995,23 +2220,7 @@ pub fn set_token(env: &Env, admin: &Address, token: &Address) -> Result<(), Circ
     env.storage().instance().set(&DataKey::Circle, &circle);
     Ok(())
 }
-/// Sets the protocol fee in basis points.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `admin`: Must match the stored admin address and authorise the call
-/// - `fee_bps`: Fee in basis points, from 0 to 10_000 inclusive
-///
-/// # Returns
-/// `Ok(())` after storing the value in instance storage under `DataKey::FeeBps`.
-///
-/// # Errors
-/// - `ContractPaused` if the contract is paused
-/// - `NotInitialized` if no admin is stored
-/// - `Unauthorized` if `admin` is not the stored admin
-/// - `InvalidAmount` if `fee_bps` is greater than 10_000
 pub fn set_fee_bps(env: &Env, admin: &Address, fee_bps: u32) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -3049,13 +2258,11 @@ pub fn set_fee_bps(env: &Env, admin: &Address, fee_bps: u32) -> Result<(), Circl
 /// # Panics
 /// Never panics. All errors are returned as typed CircleError variants.
 // Closes #202: set_allowlist correctly writes to DataKey::Allowlist
-/// Replaces the allowlist. Admin only; blocked while paused.
 pub fn set_allowlist(
     env: &Env,
     admin: &Address,
     allowlist: Vec<Address>,
 ) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -3088,10 +2295,7 @@ pub fn get_allowlist(env: &Env) -> Vec<Address> {
         .unwrap_or_else(|| Vec::new(env))
 }
 
-/// Sets the primary price oracle. Admin only; rejected while the contract is
-/// paused. The fallback oracle is set separately with `set_fallback_oracle`.
 pub fn set_oracle(env: &Env, admin: &Address, oracle: &Address) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -3105,13 +2309,11 @@ pub fn set_oracle(env: &Env, admin: &Address, oracle: &Address) -> Result<(), Ci
     Ok(())
 }
 
-/// Sets the fallback oracle address. Admin only; blocked while paused.
 pub fn set_fallback_oracle(
     env: &Env,
     admin: &Address,
     oracle: &Address,
 ) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let s: Address = env
         .storage()
         .instance()
@@ -3125,12 +2327,10 @@ pub fn set_fallback_oracle(
     Ok(())
 }
 
-/// Returns the primary oracle address, or `None` if none has been set.
 pub fn get_oracle(env: &Env) -> Option<Address> {
     oracle::get_primary_oracle(env)
 }
 
-/// Returns the configured fallback oracle, or `None` if unset.
 pub fn get_fallback_oracle(env: &Env) -> Option<Address> {
     oracle::get_fallback_oracle(env)
 }
@@ -3174,9 +2374,9 @@ pub fn calculate_health_score(
     let mut total_contributions: u32 = 0;
     for i in 0..contributions.len() {
         if let Some(c) = contributions.get(i) {
-            total_contributions = total_contributions.saturating_add(1);
+            total_contributions += 1;
             if c.on_time {
-                on_time_count = on_time_count.saturating_add(1);
+                on_time_count += 1;
             }
         }
     }
@@ -3191,11 +2391,11 @@ pub fn calculate_health_score(
     let mut exited_count: u32 = 0;
     for i in 0..members.len() {
         if let Some(m) = members.get(i) {
-            member_count = member_count.saturating_add(1);
+            member_count += 1;
             if m.status == MEMBER_DEFAULTED {
-                defaulted_count = defaulted_count.saturating_add(1);
+                defaulted_count += 1;
             } else if m.status == MEMBER_EXITED {
-                exited_count = exited_count.saturating_add(1);
+                exited_count += 1;
             }
         }
     }
@@ -3203,16 +2403,15 @@ pub fn calculate_health_score(
         (BPS_SCALE, BPS_SCALE)
     } else {
         (
-            member_count.saturating_sub(defaulted_count).saturating_mul(BPS_SCALE) / member_count,
-            member_count.saturating_sub(exited_count).saturating_mul(BPS_SCALE) / member_count,
+            (member_count - defaulted_count).saturating_mul(BPS_SCALE) / member_count,
+            (member_count - exited_count).saturating_mul(BPS_SCALE) / member_count,
         )
     };
 
-    let weighted = u64::from(on_time_rate_bps)
-        .saturating_mul(40)
-        .saturating_add(u64::from(completion_rate_bps).saturating_mul(35))
-        .saturating_add(u64::from(member_retention_bps).saturating_mul(25));
-    let score = (weighted / u64::from(BPS_SCALE)) as u32;
+    let weighted = on_time_rate_bps as u64 * 40
+        + completion_rate_bps as u64 * 35
+        + member_retention_bps as u64 * 25;
+    let score = (weighted / (BPS_SCALE as u64 * 100)) as u32;
 
     HealthScoreResult {
         score: score.min(100),
@@ -3222,21 +2421,6 @@ pub fn calculate_health_score(
     }
 }
 
-/// Computes the SHA-256 hash of a circle's configuration.
-///
-/// The hash covers the fixed config fields (organizer, token, name, amounts,
-/// limits, deadlines and slug). Mutable state such as `current_round`, `status`
-/// and totals is not included.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `circle`: Circle whose configuration is hashed
-///
-/// # Returns
-/// 32-byte SHA-256 digest of the XDR-encoded `CircleConfig`.
-///
-/// # Panics
-/// Does not panic. Used to write `RoundConfigSnapshot` at setup and on each round advance.
 pub fn compute_circle_config_hash(env: &Env, circle: &Circle) -> BytesN<32> {
     let config = CircleConfig {
         organizer: circle.organizer.clone(),
@@ -3253,16 +2437,11 @@ pub fn compute_circle_config_hash(env: &Env, circle: &Circle) -> BytesN<32> {
         grace_period_seconds: circle.grace_period_seconds,
         max_strikes: circle.max_strikes,
         slug: circle.slug.clone(),
-        max_withdrawal_per_tx: circle.max_withdrawal_per_tx,
-        daily_withdrawal_limit: circle.daily_withdrawal_limit,
-        min_duration_seconds: circle.min_duration_seconds,
     };
     let xdr_bytes = config.to_xdr(env);
     env.crypto().sha256(&xdr_bytes).into()
 }
 
-/// Returns the SHA-256 hash of the configuration snapshot recorded for `round`.
-/// Fails with `InvalidRound` if no snapshot exists for that round.
 pub fn query_round_config(env: &Env, round: u32) -> Result<BytesN<32>, CircleError> {
     env.storage()
         .persistent()
@@ -3270,18 +2449,6 @@ pub fn query_round_config(env: &Env, round: u32) -> Result<BytesN<32>, CircleErr
         .ok_or(CircleError::InvalidRound)
 }
 
-/// Returns the fee ledger recorded for a round.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `round`: Round number to look up
-///
-/// # Returns
-/// The stored `RoundFeeLedger` for `round`. If none is stored, a zeroed ledger
-/// for that round is returned (`payout_fee`, `late_penalty_fee` and `total_fee` are 0).
-///
-/// # Panics
-/// Does not panic. Performs no authorisation and does not check that the round exists.
 pub fn get_round_fee_ledger(env: &Env, round: u32) -> RoundFeeLedger {
     env.storage()
         .persistent()
@@ -3289,24 +2456,6 @@ pub fn get_round_fee_ledger(env: &Env, round: u32) -> RoundFeeLedger {
         .unwrap_or_else(|| empty_round_fee_ledger(round))
 }
 
-/// Marks a payout as scheduled for the current round.
-///
-/// Sets `PayoutScheduled(round)` to `true`. It does not transfer funds.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `caller`: Must be the circle organizer or the stored admin, and must authorise the call
-/// - `round`: Round to schedule. Must equal the circle's `current_round`
-///
-/// # Returns
-/// `Ok(())` after the flag is written. Calling it again for the same round rewrites the flag.
-///
-/// # Errors
-/// - `ContractPaused` if the contract is paused
-/// - `NotActive` if a reentrancy guard is already held or the circle status is not active
-/// - `NotInitialized` if the circle or admin is not stored
-/// - `Unauthorized` if `caller` is neither the organizer nor the admin
-/// - `RoundNotCurrent` if `round` is not the current round
 pub fn schedule_payout(env: &Env, caller: &Address, round: u32) -> Result<(), CircleError> {
     pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
     let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
@@ -3336,7 +2485,6 @@ pub fn schedule_payout(env: &Env, caller: &Address, round: u32) -> Result<(), Ci
     Ok(())
 }
 
-/// Returns whether a payout is scheduled for `round`. `false` if none.
 pub fn is_payout_scheduled(env: &Env, round: u32) -> bool {
     env.storage()
         .persistent()
@@ -3344,419 +2492,57 @@ pub fn is_payout_scheduled(env: &Env, round: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Cancels the active round auction, refunding the current highest bidder (winner)
-/// and clearing auction state in one atomic sequence.
-///
-/// # Security & Atomicity
-/// Transfer of the refund occurs in the same execution context before or alongside
-/// state clearing. If the token transfer fails (e.g. insufficient contract balance),
-/// the entire transaction aborts and rolls back: auction bids and circle state remain intact.
-pub fn cancel_auction(env: &Env, caller: &Address) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    caller.require_auth();
-
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-
-    if *caller != circle.organizer {
-        return Err(CircleError::NotOrganizer);
-    }
-
-    if circle.payout_type != PAYOUT_AUCTION {
-        return Err(CircleError::InvalidPayoutType);
-    }
-
-    let bids: Vec<AuctionBid> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Bids)
-        .unwrap_or_else(|| Vec::new(env));
-
-    let mut max_bps: u32 = 0;
-    let mut winner: Option<AuctionBid> = None;
-    for i in 0..bids.len() {
-        let b = bids.get(i).ok_or(CircleError::VecAccessError)?;
-        if b.round == circle.current_round && b.discount_bips >= max_bps {
-            max_bps = b.discount_bips;
-            winner = Some(b);
-        }
-    }
-
-    let mut refunded_bidder: Option<Address> = None;
-    let mut refunded_amount: i128 = 0;
-
-    if let Some(ref w) = winner {
-        refunded_bidder = Some(w.bidder.clone());
-        let contributions: Vec<Contribution> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Contributions)
-            .unwrap_or_else(|| Vec::new(env));
-        for i in 0..contributions.len() {
-            let c = contributions.get(i).ok_or(CircleError::VecAccessError)?;
-            if c.member == w.bidder && c.round == circle.current_round {
-                refunded_amount = refunded_amount
-                    .checked_add(c.amount)
-                    .ok_or(CircleError::InvalidAmount)?;
-            }
-        }
-        if refunded_amount == 0 {
-            refunded_amount = circle.contribution_amount;
-        }
-
-        if refunded_amount > 0 {
-            let token_client = soroban_sdk::token::Client::new(env, &circle.token);
-            token_client.transfer(&circle.id, &w.bidder, &refunded_amount);
-        }
-    }
-
-    // Atomically clear auction bids for current round
-    let mut remaining_bids = Vec::new(env);
-    for i in 0..bids.len() {
-        let b = bids.get(i).ok_or(CircleError::VecAccessError)?;
-        if b.round != circle.current_round {
-            remaining_bids.push_back(b);
-        }
-    }
-    env.storage()
-        .persistent()
-        .set(&DataKey::Bids, &remaining_bids);
-
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("auc_cncl")),
-        AuctionCancelled {
-            round: circle.current_round,
-            cancelled_by: caller.clone(),
-            refunded_bidder,
-            refunded_amount,
-        },
-    );
-
-    Ok(())
-}
-
-/// Queries the top `n` contributors over the circle lifetime, ordered by total contribution amount descending.
-///
-/// # Gas Boundedness
-/// Hard cap on leaderboard entries returned by `query_top_contributors`.
-pub const MAX_LEADERBOARD_LIMIT: u32 = 50;
-
-/// The input `n` is strictly clamped to `MAX_LEADERBOARD_LIMIT` (50) to prevent unbounded computation
-/// and guarantee gas consumption remains within Soroban limits.
-///
-/// # Stable Tie-breaking
-/// When two members have identical total contributions, ties are resolved deterministically:
-/// 1. Total contribution descending
-/// 2. Earliest contribution/join timestamp ascending (earlier staker/contributor wins)
-/// 3. Member address lexicographical order ascending
-pub fn query_top_contributors(env: &Env, n: u32) -> Result<Vec<(Address, i128)>, CircleError> {
-    let limit = if n > MAX_LEADERBOARD_LIMIT {
-        MAX_LEADERBOARD_LIMIT
-    } else {
-        n
-    };
-
-    if limit == 0 {
-        return Ok(Vec::new(env));
-    }
-
-    let members: Vec<Member> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Members)
-        .unwrap_or_else(|| Vec::new(env));
-
-    let contributions: Vec<Contribution> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Contributions)
-        .unwrap_or_else(|| Vec::new(env));
-
-    let mut totals: Map<Address, (i128, u64)> = Map::new(env);
-    for i in 0..members.len() {
-        if let Some(m) = members.get(i) {
-            totals.set(m.address, (m.total_contributions, m.joined_at));
-        }
-    }
-
-    for i in 0..contributions.len() {
-        if let Some(c) = contributions.get(i) {
-            let (prev_total, earliest_ts) =
-                totals.get(c.member.clone()).unwrap_or((0i128, c.timestamp));
-            let new_total = if members.is_empty() {
-                prev_total.saturating_add(c.amount)
-            } else {
-                prev_total
-            };
-            let new_ts = if earliest_ts == 0 || c.timestamp < earliest_ts {
-                c.timestamp
-            } else {
-                earliest_ts
-            };
-            totals.set(c.member, (new_total, new_ts));
-        }
-    }
-
-    let mut sorted_addrs = Vec::<Address>::new(env);
-    let mut sorted_totals = Vec::<i128>::new(env);
-    let mut sorted_ts = Vec::<u64>::new(env);
-
-    for (addr, (tot, ts)) in totals.iter() {
-        let mut insert_pos = sorted_totals.len();
-        for j in 0..sorted_totals.len() {
-            let cur_tot = sorted_totals.get(j).ok_or(CircleError::VecAccessError)?;
-            let cur_ts = sorted_ts.get(j).ok_or(CircleError::VecAccessError)?;
-            let cur_addr = sorted_addrs.get(j).ok_or(CircleError::VecAccessError)?;
-
-            let beats = if tot != cur_tot {
-                tot > cur_tot
-            } else if ts != cur_ts {
-                ts < cur_ts
-            } else {
-                addr < cur_addr
-            };
-
-            if beats {
-                insert_pos = j;
-                break;
-            }
-        }
-
-        if insert_pos < limit {
-            sorted_addrs.insert(insert_pos, addr);
-            sorted_totals.insert(insert_pos, tot);
-            sorted_ts.insert(insert_pos, ts);
-
-            if sorted_totals.len() > limit {
-                sorted_addrs.pop_back();
-                sorted_totals.pop_back();
-                sorted_ts.pop_back();
-            }
-        }
-    }
-
-    let mut result = Vec::<(Address, i128)>::new(env);
-    for i in 0..sorted_totals.len() {
-        let addr = sorted_addrs.get(i).ok_or(CircleError::VecAccessError)?;
-        let tot = sorted_totals.get(i).ok_or(CircleError::VecAccessError)?;
-        result.push_back((addr, tot));
-    }
-    Ok(result)
-}
-
-/// Allows the organizer or admin to withdraw accumulated treasury funds.
-///
-/// Enforces a per-transaction cap and a rolling daily limit to prevent
-/// draining the treasury under a compromised organizer key.  Amounts above
-/// the single-transaction cap require a member vote via the existing
-/// `vote_payout` flow.
-///
-/// # Parameters
-/// - `env`: Contract execution environment
-/// - `caller`: Address requesting the withdrawal (must be organizer or admin)
-/// - `amount`: Amount to withdraw from the treasury
-///
-/// # Returns
-/// - `Ok(())` on successful withdrawal
-/// - `Err(CircleError::Unauthorized)` if caller is neither organizer nor admin
-/// - `Err(CircleError::InvalidAmount)` if amount is not positive
-/// - `Err(CircleError::WithdrawalCapExceeded)` if amount exceeds max_withdrawal_per_tx
-/// - `Err(CircleError::DailyWithdrawalLimitExceeded)` if daily limit is exceeded
-///
-/// # Authorization
-/// Requires authentication from the `caller` address.
-///
-/// # Notes
-/// - Daily window resets at midnight UTC (based on ledger timestamp).
-/// - The treasury balance is checked before transfer to avoid host errors.
-pub fn withdraw_treasury(env: &Env, caller: &Address, amount: i128) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    let circle: Circle = env
-        .storage()
-        .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    let stored_admin: Address = env
+/// Configures whether the organizer may join their own circle (#335).
+/// Default is `false` (disallow). Admin-only. Documented policy:
+/// Organizer participation creates conflict of interest (controls rounds, votes, payouts).
+/// Option 1 (default): Disallow organizer from joining. Set `allow=true` to override per-circle.
+pub fn set_allow_organizer_join(env: &Env, admin: &Address, allow: bool) -> Result<(), CircleError> {
+    let s: Address = env
         .storage()
         .instance()
         .get(&DataKey::Admin)
         .ok_or(CircleError::NotInitialized)?;
-    if caller != &circle.organizer && caller != &stored_admin {
+    if admin != &s {
         return Err(CircleError::Unauthorized);
     }
-    caller.require_auth();
-    if amount <= 0 {
-        return Err(CircleError::InvalidAmount);
-    }
-    if circle.max_withdrawal_per_tx > 0 && amount > circle.max_withdrawal_per_tx {
-        return Err(CircleError::WithdrawalCapExceeded);
-    }
-    let now = env.ledger().timestamp();
-    let day_key = (now / 86400) as u64;
-    let mut withdrawal_day: u64 = env
-        .storage()
-        .instance()
-        .get(&DataKey::WithdrawalDay)
-        .unwrap_or(0);
-    let mut daily_amount: i128 = env
-        .storage()
-        .instance()
-        .get(&DataKey::WithdrawalAmount)
-        .unwrap_or(0);
-    if withdrawal_day != day_key {
-        withdrawal_day = day_key;
-        daily_amount = 0;
-    }
-    if circle.daily_withdrawal_limit > 0
-        && daily_amount.saturating_add(amount) > circle.daily_withdrawal_limit
-    {
-        return Err(CircleError::DailyWithdrawalLimitExceeded);
-    }
-    // Fail fast when no treasury is configured; the address itself is not used here.
-    let _treasury: Address = env
-        .storage()
-        .instance()
-        .get(&DataKey::Treasury)
-        .ok_or(CircleError::NotInitialized)?;
-    let token_client = soroban_sdk::token::Client::new(env, &circle.token);
-    let treasury_balance = token_client.balance(&circle.id);
-    if treasury_balance < amount {
-        return Err(CircleError::InsufficientContractBalance);
-    }
-    token_client.transfer(&circle.id, caller, &amount);
-    daily_amount = math::safe_add(daily_amount, amount).map_err(|_| CircleError::InvalidAmount)?;
-    env.storage()
-        .instance()
-        .set(&DataKey::WithdrawalDay, &withdrawal_day);
-    env.storage()
-        .instance()
-        .set(&DataKey::WithdrawalAmount, &daily_amount);
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("withdraw")),
-        TreasuryWithdrawn {
-            caller: caller.clone(),
-            amount,
-            daily_total: daily_amount,
-        },
-    );
+    admin.require_auth();
+    env.storage().instance().set(&DataKey::AllowOrganizerJoin, &allow);
     Ok(())
 }
 
-/// #357 — Update mutable circle metadata (name, description/slug).
-///
-/// Immutable fields (token, contribution_amount, max_members, payout_type,
-/// total_rounds) are rejected with `CircleError::MetadataImmutable`.
-///
-/// # Authorization
-/// Requires authentication from the circle organizer or admin.
-pub fn update_metadata(
-    env: &Env,
-    caller: &Address,
-    field: soroban_sdk::String,
-    value: soroban_sdk::String,
-) -> Result<(), CircleError> {
-    pause::when_not_paused(env).map_err(|_| CircleError::ContractPaused)?;
-    let _guard = ReentrancyGuard::new(env).map_err(|_| CircleError::NotActive)?;
-    caller.require_auth();
-    let mut circle: Circle = env
-        .storage()
+pub fn get_allow_organizer_join(env: &Env) -> bool {
+    env.storage()
         .instance()
-        .get(&DataKey::Circle)
-        .ok_or(CircleError::NotInitialized)?;
-    let stored_admin: Address = env
+        .get(&DataKey::AllowOrganizerJoin)
+        .unwrap_or(false)
+}
+/// Upgrade proxy for Circle contract (#334) — admin-only, preserves state stored in proxy/contract storage.
+/// Uses Soroban's native `deployer().update_current_contract_wasm`.
+pub fn upgrade(env: &Env, admin: &Address, new_wasm_hash: &soroban_sdk::BytesN<32>) -> Result<(), CircleError> {
+    let s: Address = env
         .storage()
         .instance()
         .get(&DataKey::Admin)
         .ok_or(CircleError::NotInitialized)?;
-    if caller != &circle.organizer && caller != &stored_admin {
+    if admin != &s {
         return Err(CircleError::Unauthorized);
     }
-    // Determine which field to update; reject immutable ones.
-    if field == soroban_sdk::String::from_str(env, "name") {
-        circle.name = value.clone();
-        env.storage().instance().set(&DataKey::Circle, &circle);
-    } else if field == soroban_sdk::String::from_str(env, "slug") {
-        circle.slug = value.clone();
-        env.storage().instance().set(&DataKey::Circle, &circle);
-    } else if field == soroban_sdk::String::from_str(env, "description") {
-        env.storage()
-            .instance()
-            .set(&DataKey::Description, &value);
-    } else if field == soroban_sdk::String::from_str(env, "token")
-        || field == soroban_sdk::String::from_str(env, "contribution_amount")
-        || field == soroban_sdk::String::from_str(env, "max_members")
-        || field == soroban_sdk::String::from_str(env, "payout_type")
-        || field == soroban_sdk::String::from_str(env, "total_rounds")
-    {
-        // Immutable fields — explicitly reject rather than silently ignoring.
-        return Err(CircleError::MetadataImmutable);
-    } else {
-        return Err(CircleError::InvalidAmount);
-    }
-    env.events().publish(
-        (env.current_contract_address(), symbol_short!("meta_upd")),
-        MetadataUpdated {
-            updater: caller.clone(),
-            field,
-        },
-    );
-    Ok(())
+    common::upgrade::upgrade_contract(env, admin, new_wasm_hash).map_err(|_| CircleError::Unauthorized)
 }
 
-/// #357 — Returns the circle description metadata, if set.
-pub fn get_description(env: &Env) -> Option<soroban_sdk::String> {
-    env.storage().instance().get(&DataKey::Description)
+/// Set implementation address for proxy pattern (#334) — admin-only.
+pub fn set_implementation(env: &Env, admin: &Address, new_impl: &Address) -> Result<(), CircleError> {
+    let s: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(CircleError::NotInitialized)?;
+    if admin != &s {
+        return Err(CircleError::Unauthorized);
+    }
+    common::upgrade::set_implementation(env, admin, new_impl).map_err(|_| CircleError::Unauthorized)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::{contract, contractimpl, Env};
-
-    #[contract]
-    struct TestContract;
-
-    #[contractimpl]
-    impl TestContract {
-        pub fn ping(_env: Env) -> u32 {
-            1
-        }
-    }
-
-    #[test]
-    fn test_init_invalid_members_rejected() {
-        let env = Env::default();
-        let admin = Address::generate(&env);
-        let factory = Address::generate(&env);
-        let config = CircleConfig {
-            organizer: admin.clone(),
-            token: Address::generate(&env),
-            name: soroban_sdk::String::from_str(&env, "Test"),
-            contribution_amount: 100,
-            max_members: 1,
-            payout_type: 0,
-            total_rounds: 3,
-            contribution_deadline_seconds: 3600,
-            min_moi_score: 0,
-            collateral_amount: 0,
-            penalty_bps: 0,
-            grace_period_seconds: 0,
-            max_strikes: 3,
-            slug: soroban_sdk::String::from_str(&env, "test"),
-            max_withdrawal_per_tx: 0,
-            daily_withdrawal_limit: 0,
-            min_duration_seconds: 0,
-        };
-        let contract = env.register(TestContract, ());
-        assert_eq!(
-            env.as_contract(&contract, || init(&env, &admin, &factory, &config)),
-            Err(CircleError::InvalidAmount)
-        );
-    }
+pub fn get_implementation(env: &Env) -> Option<Address> {
+    common::upgrade::get_implementation(env)
 }
