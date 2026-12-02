@@ -134,8 +134,8 @@ pub struct Staking;
 
 #[contractimpl]
 impl Staking {
-    pub fn init(env: Env, admin: Address, token: Address) {
-        contract::init(&env, &admin, &token);
+    pub fn init(env: Env, admin: Address, token: Address) -> Result<(), types::StakingError> {
+        contract::init(&env, &admin, &token)
     }
 
     pub fn stake(
@@ -258,6 +258,15 @@ impl Staking {
         amount: i128,
     ) -> Result<(), types::StakingError> {
         contract::create_slash_notice(&env, &admin, &user, amount)
+    }
+
+    /// #445 — Paginated active stakers query.
+    pub fn query_stakers_page(
+        env: Env,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<types::StakersPage, types::StakingError> {
+        contract::query_stakers_page(&env, cursor, limit)
     }
 }
 

@@ -46,6 +46,15 @@ pub struct Proposal {
     pub votes_abstain: i128,
 }
 
+/// Immutable quorum data captured when a proposal is created.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuorumSnapshot {
+    pub eligible_weight: i128,
+    pub required_threshold: u32,
+    pub snapshot_ledger: u32,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct ProposalMetadata {
@@ -120,6 +129,7 @@ pub enum DataKey {
     Vote(u64, Address),
     Deposit(u64),
     PendingConfig,
+    QuorumSnapshot(u64),
     ProposalsByStatus(ProposalStatus),
     StakingContract,
     Delegation(Address),
@@ -265,4 +275,17 @@ pub struct DepositForfeited {
     #[topic]
     pub proposer: Address,
     pub amount: i128,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_governance_error_values() {
+        assert_eq!(GovernanceError::NotInitialized as u32, 1);
+        assert_eq!(GovernanceError::AlreadyInitialized as u32, 2);
+        assert_eq!(GovernanceError::Unauthorized as u32, 3);
+        assert_eq!(GovernanceError::CircularDelegation as u32, 19);
+    }
 }
