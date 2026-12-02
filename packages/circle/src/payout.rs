@@ -12,8 +12,22 @@ fn ensure_active_unpaid_member(circle: &Circle, member: &Member) -> Result<(), C
     Ok(())
 }
 
+/// Resolves a random recipient for the given round using VRF-shuffled positions.
+///
+/// # Arguments
+/// * `env` - Soroban environment.
+/// * `circle` - The active circle instance containing configuration and payout bitmap.
+/// * `round` - The current payout round number.
+///
+/// # Storage Touched
+/// * Reads `DataKey::Members` to map positions to active member addresses.
+///
+/// # Returns
+/// * `Ok(Address)` - The chosen active and unpaid recipient address.
+/// * `Err(CircleError)` - If members are uninitialized or no eligible recipient is found.
 pub fn resolve_random(env: &Env, circle: &Circle, round: u32) -> Result<Address, CircleError> {
-    let positions = vrf::shuffle_positions(env, circle.max_members, round * 1000)
+    let nonce = round.checked_mul(1000).ok_or(CircleError::InvalidAmount)?;
+    let positions = vrf::shuffle_positions(env, circle.max_members, nonce)
         .map_err(|_| CircleError::InvalidAmount)?;
     let members: Vec<Member> = env
         .storage()
@@ -51,6 +65,21 @@ pub fn resolve_random(env: &Env, circle: &Circle, round: u32) -> Result<Address,
     Err(CircleError::PayoutAlreadyExecuted)
 }
 
+/// Resolves a fixed-order round payout based on predetermined member positions.
+///
+/// # Arguments
+/// * `env` - Soroban environment.
+/// * `circle` - The active circle instance containing configuration and payout bitmap.
+/// * `round` - The current payout round index used to derive position `round % circle.max_members`.
+///
+/// # Storage Touched
+/// * Reads `DataKey::Members` for active circle participant mapping.
+///
+/// # Returns
+/// * `Ok(Address)` - The member address assigned to the current position.
+/// * `Err(CircleError::PayoutAlreadyExecuted)` - If the position has already been paid out.
+/// * `Err(CircleError::NotInitialized)` - If the members list is not in storage.
+/// * `Err(CircleError::NotMember)` - If no active member is assigned to the derived position.
 pub fn resolve_fixed(env: &Env, circle: &Circle, round: u32) -> Result<Address, CircleError> {
     let pos = (round % circle.max_members) as u32;
     if (circle.payout_bitmap & (1u128 << pos)) != 0 {
@@ -71,6 +100,20 @@ pub fn resolve_fixed(env: &Env, circle: &Circle, round: u32) -> Result<Address, 
     pos_to_addr.get(pos).ok_or(CircleError::NotMember)
 }
 
+/// Resolves an auction-based round payout by selecting the highest discount bid.
+///
+/// # Arguments
+/// * `env` - Soroban environment.
+/// * `circle` - The active circle instance containing configuration and payout bitmap.
+/// * `round` - The current payout round number.
+///
+/// # Storage Touched
+/// * Reads `DataKey::Bids` for recorded auction bids.
+/// * Reads `DataKey::Members` for active circle participants.
+///
+/// # Returns
+/// * `Ok((Address, u32))` - Tuple of (winner address, discount in basis points).
+/// * `Err(CircleError)` - If no bids exist (`VoteQuorumNotMet`), members uninitialized, payout already executed, or bidder is not an active member.
 pub fn resolve_auction(
     env: &Env,
     circle: &Circle,
@@ -121,7 +164,11 @@ pub fn resolve_vote(env: &Env, circle: &Circle, round: u32) -> Result<Address, C
         .get(&DataKey::Members)
         .ok_or(CircleError::NotInitialized)?;
     let active = count_active(env)?;
-    let quorum = (active / 2) + 1;
+    let quorum = active
+        .checked_div(2)
+        .ok_or(CircleError::InvalidAmount)?
+        .checked_add(1)
+        .ok_or(CircleError::InvalidAmount)?;
     let mut tally: Map<Address, u32> = Map::new(env);
     let mut match_count: u32 = 0;
     for i in 0..votes.len() {
@@ -172,4 +219,16 @@ fn count_active(env: &Env) -> Result<u32, CircleError> {
         }
     }
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn test_count_active_uninitialized_returns_error() {
+        let env = Env::default();
+        assert_eq!(count_active(&env), Err(CircleError::NotInitialized));
+    }
 }
