@@ -6,7 +6,7 @@
 //! here.  All mutation functions perform access-control checks first, before
 //! touching storage.
 use crate::types::*;
-use common::{math, pause};
+use common::{math, pause, ttl};
 use soroban_sdk::{Address, BytesN, Env, Val, Vec};
 
 const BPS_DENOM: i128 = 10_000;
@@ -29,22 +29,23 @@ fn validate_config(config: &GovernanceConfig) -> Result<(), GovernanceError> {
 }
 
 fn add_proposal_to_status_index(env: &Env, status: &ProposalStatus, proposal_id: u64) {
+    let key = DataKey::ProposalsByStatus(status.clone());
     let mut list: Vec<u64> = env
         .storage()
         .persistent()
-        .get(&DataKey::ProposalsByStatus(status.clone()))
+        .get(&key)
         .unwrap_or_else(|| Vec::new(env));
     list.push_back(proposal_id);
-    env.storage()
-        .persistent()
-        .set(&DataKey::ProposalsByStatus(status.clone()), &list);
+    env.storage().persistent().set(&key, &list);
+    ttl::extend_persistent(env, &key);
 }
 
 fn remove_proposal_from_status_index(env: &Env, status: &ProposalStatus, proposal_id: u64) {
+    let key = DataKey::ProposalsByStatus(status.clone());
     let list: Vec<u64> = env
         .storage()
         .persistent()
-        .get(&DataKey::ProposalsByStatus(status.clone()))
+        .get(&key)
         .unwrap_or_else(|| Vec::new(env));
     let mut new_list = Vec::new(env);
     for i in 0..list.len() {
@@ -54,9 +55,8 @@ fn remove_proposal_from_status_index(env: &Env, status: &ProposalStatus, proposa
             }
         }
     }
-    env.storage()
-        .persistent()
-        .set(&DataKey::ProposalsByStatus(status.clone()), &new_list);
+    env.storage().persistent().set(&key, &new_list);
+    ttl::extend_persistent(env, &key);
 }
 
 pub fn init(env: &Env, admin: &Address, config: &GovernanceConfig) -> Result<(), GovernanceError> {
@@ -68,6 +68,7 @@ pub fn init(env: &Env, admin: &Address, config: &GovernanceConfig) -> Result<(),
     env.storage().instance().set(&DataKey::Admin, admin);
     env.storage().instance().set(&DataKey::Config, config);
     env.storage().instance().set(&DataKey::ProposalCount, &0u64);
+    ttl::extend_instance(env);
     Ok(())
 }
 
@@ -144,19 +145,24 @@ pub fn create_proposal(
         required_threshold: config.quorum_votes,
         snapshot_ledger: env.ledger().sequence(),
     };
+    let quorum_key = DataKey::QuorumSnapshot(id);
     env.storage()
         .persistent()
-        .set(&DataKey::QuorumSnapshot(id), &quorum_snapshot);
+        .set(&quorum_key, &quorum_snapshot);
+    ttl::extend_persistent(env, &quorum_key);
+    let proposal_key = DataKey::Proposal(id);
+    env.storage().persistent().set(&proposal_key, &proposal);
+    ttl::extend_persistent(env, &proposal_key);
+    let deposit_key = DataKey::Deposit(id);
     env.storage()
         .persistent()
-        .set(&DataKey::Proposal(id), &proposal);
-    env.storage()
-        .persistent()
-        .set(&DataKey::Deposit(id), &deposit_amount);
+        .set(&deposit_key, &deposit_amount);
+    ttl::extend_persistent(env, &deposit_key);
     env.storage().instance().set(
         &DataKey::ProposalCount,
         &id.checked_add(1).ok_or(GovernanceError::InvalidConfig)?,
     );
+    ttl::extend_instance(env);
     add_proposal_to_status_index(env, &ProposalStatus::Active, id);
     ProposalCreated {
         id,
@@ -213,8 +219,11 @@ pub fn cast_vote(
     total_vote_power =
         math::safe_add(total_vote_power, p).map_err(|_| GovernanceError::InvalidConfig)?;
 
+    // Bounded key: at most one immutable VoteRecord per (proposal_id, voter)
+    // pair, enforced by the AlreadyVoted check above.
+    let vote_key = DataKey::Vote(proposal_id, voter.clone());
     env.storage().persistent().set(
-        &DataKey::Vote(proposal_id, voter.clone()),
+        &vote_key,
         &VoteRecord {
             voter: voter.clone(),
             vote: vote.clone(),
@@ -222,6 +231,7 @@ pub fn cast_vote(
             timestamp: now,
         },
     );
+    ttl::extend_persistent(env, &vote_key);
     VoteCast {
         id: proposal_id,
         voter: voter.clone(),
@@ -238,17 +248,14 @@ pub fn cast_vote(
         .unwrap_or_else(|| Vec::new(env));
     for i in 0..delegators.len() {
         if let Some(d) = delegators.get(i) {
-            if !env
-                .storage()
-                .persistent()
-                .has(&DataKey::Vote(proposal_id, d.clone()))
-            {
+            let delegator_vote_key = DataKey::Vote(proposal_id, d.clone());
+            if !env.storage().persistent().has(&delegator_vote_key) {
                 let dp = get_vote_power(env, &d);
                 total_vote_power = math::safe_add(total_vote_power, dp)
                     .map_err(|_| GovernanceError::InvalidConfig)?;
 
                 env.storage().persistent().set(
-                    &DataKey::Vote(proposal_id, d.clone()),
+                    &delegator_vote_key,
                     &VoteRecord {
                         voter: d.clone(),
                         vote: vote.clone(),
@@ -256,6 +263,7 @@ pub fn cast_vote(
                         timestamp: now,
                     },
                 );
+                ttl::extend_persistent(env, &delegator_vote_key);
                 VoteCast {
                     id: proposal_id,
                     voter: d.clone(),
@@ -281,9 +289,10 @@ pub fn cast_vote(
                 .map_err(|_| GovernanceError::InvalidConfig)?;
         }
     }
-    env.storage()
-        .persistent()
-        .set(&DataKey::Proposal(proposal_id), &proposal);
+    let proposal_key = DataKey::Proposal(proposal_id);
+    env.storage().persistent().set(&proposal_key, &proposal);
+    ttl::extend_persistent(env, &proposal_key);
+    ttl::extend_instance(env);
     Ok(())
 }
 

@@ -43,6 +43,11 @@ pub struct ReentrancyGuard {
 
 impl ReentrancyGuard {
     /// Acquires the reentrancy lock. Returns an error if already locked.
+    ///
+    /// Storage safety: `REENTRANCY_KEY` is a single bounded constant `Symbol`
+    /// (O(1) key count per contract) stored in **temporary** storage with an
+    /// explicit short TTL (`extend_ttl(..., 1, 2)`), so it cannot cause
+    /// unbounded state growth or permanent contract lockup.
     pub fn new(env: &Env) -> Result<Self, ReentrancyError> {
         let locked: bool = env
             .storage()
@@ -84,4 +89,61 @@ impl Drop for ReentrancyGuard {
 #[derive(Debug)]
 pub enum ReentrancyError {
     ReentrantCall = 1,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger as _;
+    use soroban_sdk::{contract, Env};
+
+    #[contract]
+    struct ReentrancyTestContract;
+
+    #[test]
+    fn test_reentrancy_guard_blocks_nested_and_releases_on_drop() {
+        let env = Env::default();
+        let contract_id = env.register(ReentrancyTestContract, ());
+
+        env.as_contract(&contract_id, || {
+            let guard = ReentrancyGuard::new(&env).expect("initial acquire should succeed");
+            assert!(matches!(
+                ReentrancyGuard::new(&env),
+                Err(ReentrancyError::ReentrantCall)
+            ));
+            drop(guard);
+
+            let _guard2 = ReentrancyGuard::new(&env).expect("re-acquire after drop should succeed");
+        });
+    }
+
+    #[test]
+    fn test_reentrancy_temporary_key_expires_after_ledger_advance() {
+        let env = Env::default();
+        let contract_id = env.register(ReentrancyTestContract, ());
+
+        env.as_contract(&contract_id, || {
+            crate::ttl::extend_instance(&env);
+            let guard = ReentrancyGuard::new(&env).expect("initial acquire should succeed");
+            // Simulate an aborted call where Drop did not run.
+            core::mem::forget(guard);
+
+            assert!(matches!(
+                ReentrancyGuard::new(&env),
+                Err(ReentrancyError::ReentrantCall)
+            ));
+        });
+
+        // Advance well past the temporary TTL (while instance TTL remains active)
+        // to verify the bounded temporary entry expires cleanly.
+        env.ledger().with_mut(|li| li.sequence_number += 5_000);
+
+        env.as_contract(&contract_id, || {
+            let stored: Option<bool> = env.storage().temporary().get(&REENTRANCY_KEY);
+            assert_eq!(stored, None);
+
+            let _guard =
+                ReentrancyGuard::new(&env).expect("lock should auto-expire after ledger advance");
+        });
+    }
 }

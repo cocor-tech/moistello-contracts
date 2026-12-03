@@ -71,6 +71,17 @@ pub fn increment_defaults(env: &Env, member: &Address) {
     ttl::extend_persistent(env, &key);
 }
 
+/// Returns the current ledger timestamp from the Soroban environment.
+///
+/// Centralizes `env.ledger().timestamp()` behind a single audit point.
+/// Stellar ledger timestamps are monotonic and determined by validator
+/// consensus per close window (~5s); small drift within validator consensus
+/// bounds is expected and tolerated since activity records are informational.
+#[inline]
+pub fn get_ledger_timestamp(env: &Env) -> u64 {
+    env.ledger().timestamp()
+}
+
 /// Add an activity record
 pub fn add_activity(env: &Env, member: &Address, activity_type: u32, impact: u32) {
     let key = DataKey::MemberLog(member.clone());
@@ -83,7 +94,7 @@ pub fn add_activity(env: &Env, member: &Address, activity_type: u32, impact: u32
         user: member.clone(),
         activity_type,
         score_impact: impact,
-        timestamp: env.ledger().timestamp(),
+        timestamp: get_ledger_timestamp(env),
     });
     env.storage().persistent().set(&key, &activities);
     ttl::extend_persistent(env, &key);

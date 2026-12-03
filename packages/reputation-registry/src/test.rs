@@ -278,3 +278,39 @@ fn test_pause_blocks_get_score() {
     client.unpause_registry(&admin);
     assert!(client.try_get_score(&user).is_ok());
 }
+
+#[test]
+fn test_activity_timestamp_recorded() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let user = Address::generate(&env);
+
+    env.ledger().with_mut(|li| li.timestamp = 1700000000);
+    client.record_activity(&user, &ACTIVITY_JOIN, &100);
+
+    let activities = client.get_activities(&user);
+    assert_eq!(activities.len(), 1);
+    assert_eq!(activities.get(0).unwrap().timestamp, 1700000000);
+}
+
+#[test]
+fn test_activity_timestamp_equal_and_large_jump() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let user = Address::generate(&env);
+
+    // Equal timestamps across consecutive activities
+    env.ledger().with_mut(|li| li.timestamp = 1_700_000_000);
+    client.record_activity(&user, &ACTIVITY_JOIN, &100);
+    client.record_activity(&user, &ACTIVITY_CONTRIBUTE, &50);
+
+    // Large timestamp jump forward
+    env.ledger().with_mut(|li| li.timestamp = 100_000_000_000);
+    client.record_activity(&user, &ACTIVITY_COMPLETE, &200);
+
+    let activities = client.get_activities(&user);
+    assert_eq!(activities.len(), 3);
+    assert_eq!(activities.get(0).unwrap().timestamp, 1_700_000_000);
+    assert_eq!(activities.get(1).unwrap().timestamp, 1_700_000_000);
+    assert_eq!(activities.get(2).unwrap().timestamp, 100_000_000_000);
+}
