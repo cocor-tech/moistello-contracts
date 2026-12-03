@@ -71,7 +71,12 @@ pub fn increment_defaults(env: &Env, member: &Address) {
     ttl::extend_persistent(env, &key);
 }
 
-/// Get current ledger timestamp in a centralized manner
+/// Returns the current ledger timestamp from the Soroban environment.
+///
+/// Centralizes `env.ledger().timestamp()` behind a single audit point.
+/// Stellar ledger timestamps are monotonic and determined by validator
+/// consensus per close window (~5s); small drift within validator consensus
+/// bounds is expected and tolerated since activity records are informational.
 #[inline]
 pub fn get_ledger_timestamp(env: &Env) -> u64 {
     env.ledger().timestamp()

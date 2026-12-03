@@ -1125,3 +1125,61 @@ mod reentrancy_tests {
         assert_eq!(stake.amount, 150_0000000);
     }
 }
+
+#[test]
+fn test_timestamp_boundary_equal_unlock_and_claimable() {
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+
+    env.ledger().set_timestamp(1_000_000);
+    let amount = 100_0000000;
+    staking_client.stake(&user, &amount, &1);
+
+    let stake = staking_client.get_stake(&user).unwrap();
+    assert_eq!(stake.start_time, 1_000_000);
+    // Equal to start_time returns full amount without division underflow.
+    assert_eq!(staking_client.get_time_weighted_amount(&user), amount);
+
+    // 1 second before unlock_time is still locked.
+    env.ledger().set_timestamp(stake.unlock_time - 1);
+    assert_eq!(
+        staking_client.try_unstake(&user),
+        Err(Ok(StakingError::StakeNotUnlocked))
+    );
+
+    // Exact equal timestamp at unlock_time succeeds.
+    env.ledger().set_timestamp(stake.unlock_time);
+    assert!(staking_client.try_unstake(&user).is_ok());
+
+    let unbonding = staking_client.get_unbonding(&user).unwrap();
+    // 1 second before claimable_time cannot claim.
+    env.ledger().set_timestamp(unbonding.claimable_time - 1);
+    assert_eq!(
+        staking_client.try_claim(&user),
+        Err(Ok(StakingError::UnbondingNotComplete))
+    );
+
+    // Exact equal timestamp at claimable_time succeeds.
+    env.ledger().set_timestamp(unbonding.claimable_time);
+    assert!(staking_client.try_claim(&user).is_ok());
+}
+
+#[test]
+fn test_timestamp_large_jump_handles_time_weight_and_claim() {
+    let (env, admin, user, token) = setup_test_env();
+    let staking_client = deploy_staking_contract(&env, &admin, &token);
+
+    env.ledger().set_timestamp(1_000);
+    let amount = 100_0000000;
+    staking_client.stake(&user, &amount, &1);
+
+    // Jump far forward in time (~3,000 years) — elapsed must cap cleanly without overflow.
+    env.ledger().set_timestamp(100_000_000_000);
+    assert_eq!(staking_client.get_time_weighted_amount(&user), amount);
+    assert!(staking_client.try_unstake(&user).is_ok());
+
+    // Jump far forward past unbonding period and verify claim succeeds.
+    env.ledger().set_timestamp(200_000_000_000);
+    assert!(staking_client.try_claim(&user).is_ok());
+    assert!(staking_client.get_unbonding(&user).is_none());
+}
