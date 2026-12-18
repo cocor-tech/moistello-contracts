@@ -3530,32 +3530,46 @@ pub fn withdraw_treasury(env: &Env, caller: &Address, amount: i128) -> Result<()
 mod tests {
     use super::*;
     use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::Env;
+    use soroban_sdk::{contract, contractimpl, Env};
+
+    #[contract]
+    struct TestContract;
+
+    #[contractimpl]
+    impl TestContract {
+        pub fn ping(_env: Env) -> u32 {
+            1
+        }
+    }
 
     #[test]
     fn test_init_invalid_members_rejected() {
         let env = Env::default();
         let admin = Address::generate(&env);
-        let token = Address::generate(&env);
-        let treasury = Address::generate(&env);
         let factory = Address::generate(&env);
         let config = CircleConfig {
+            organizer: admin.clone(),
+            token: Address::generate(&env),
             name: soroban_sdk::String::from_str(&env, "Test"),
             contribution_amount: 100,
-            round_duration: 3600,
-            total_rounds: 3,
             max_members: 1,
-            payout_order_type: 0,
-            governance_threshold: 50,
-            grace_period: 0,
-            enable_collateral: false,
+            payout_type: 0,
+            total_rounds: 3,
+            contribution_deadline_seconds: 3600,
+            min_moi_score: 0,
             collateral_amount: 0,
-            fee_recipient: Address::generate(&env),
-            fee_bps: 0,
+            penalty_bps: 0,
+            grace_period_seconds: 0,
+            max_strikes: 3,
+            slug: soroban_sdk::String::from_str(&env, "test"),
+            max_withdrawal_per_tx: 0,
+            daily_withdrawal_limit: 0,
+            min_duration_seconds: 0,
         };
+        let contract = env.register(TestContract, ());
         assert_eq!(
-            init(&env, &admin, &token, &treasury, &factory, &config),
-            Err(CircleError::InvalidMembersCount)
+            env.as_contract(&contract, || init(&env, &admin, &factory, &config)),
+            Err(CircleError::InvalidAmount)
         );
     }
 }

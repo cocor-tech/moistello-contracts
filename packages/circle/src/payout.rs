@@ -238,11 +238,25 @@ fn count_active(env: &Env) -> Result<u32, CircleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::Env;
+    use soroban_sdk::{contract, contractimpl, Env};
+
+    #[contract]
+    struct TestContract;
+
+    #[contractimpl]
+    impl TestContract {
+        pub fn ping(_env: Env) -> u32 {
+            1
+        }
+    }
 
     #[test]
     fn test_count_active_uninitialized_returns_error() {
         let env = Env::default();
-        assert_eq!(count_active(&env), Err(CircleError::NotInitialized));
+        let contract = env.register(TestContract, ());
+        assert_eq!(
+            env.as_contract(&contract, || count_active(&env)),
+            Err(CircleError::NotInitialized)
+        );
     }
 }

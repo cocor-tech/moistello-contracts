@@ -259,7 +259,9 @@ fn get_contributions_with_huge_page_arguments_returns_empty_without_overflow() {
     let env = Env::default();
     let (client, _admin, token, _id) = setup(&env);
     let m = Address::generate(&env);
+    let other = Address::generate(&env);
     client.join(&m);
+    client.join(&other);
     mint(&env, &token, &m, 100);
     client.contribute(&m, &100_i128, &0_u32);
 

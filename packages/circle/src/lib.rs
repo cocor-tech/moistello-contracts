@@ -5,9 +5,6 @@
 // rather than silently emitting warnings that can be overlooked.
 #![deny(unused_imports)]
 
-#[cfg(test)]
-#[path = "../../../circle.rs"]
-pub mod circle_rs;
 mod contract;
 mod oracle;
 mod payout;
@@ -26,6 +23,7 @@ use types::{
 pub use types::CircleError as ExportedCircleError;
 
 type AddressList = SorobanVec<Address>;
+type AmountList = SorobanVec<i128>;
 type MemberList = SorobanVec<Member>;
 type ContributionList = SorobanVec<Contribution>;
 type ReferralList = SorobanVec<Referral>;
@@ -213,7 +211,7 @@ impl Circle {
         caller: Address,
         round: u32,
         limit: u32,
-    ) -> ContractResult<u32> {
+    ) -> Result<u32, CircleError> {
         contract::refund_losing_bids(&env, &caller, round, limit)
     }
 
@@ -240,12 +238,12 @@ impl Circle {
     }
 
     /// Returns the current Dutch auction price in basis points and whether it is active.
-    pub fn dutch_auction_price(env: Env, round: u32) -> ContractResult<(u32, bool)> {
+    pub fn dutch_auction_price(env: Env, round: u32) -> Result<(u32, bool), CircleError> {
         contract::dutch_auction_price(&env, round)
     }
 
     /// Places a Dutch auction bid for `round` and returns the settled price in basis points.
-    pub fn dutch_auction_bid(env: Env, bidder: Address, round: u32) -> ContractResult<u32> {
+    pub fn dutch_auction_bid(env: Env, bidder: Address, round: u32) -> Result<u32, CircleError> {
         contract::dutch_auction_bid(&env, &bidder, round)
     }
 
@@ -279,7 +277,7 @@ impl Circle {
         env: Env,
         caller: Address,
         recipients: AddressList,
-        amounts: SorobanVec<i128>,
+        amounts: AmountList,
         round: u32,
     ) -> ContractResult {
         contract::batch_payout(&env, &caller, &recipients, &amounts, round)
@@ -417,7 +415,7 @@ impl Circle {
     }
 
     /// #469 — Top contributors by total received, newest-round weighted.
-    pub fn query_top_contributors(env: Env, n: u32) -> ContractResult<TopContributorsList> {
+    pub fn query_top_contributors(env: Env, n: u32) -> Result<TopContributorsList, CircleError> {
         contract::query_top_contributors(&env, n)
     }
 
@@ -437,7 +435,7 @@ impl Circle {
     }
 
     /// Returns the stored configuration hash for `round`.
-    pub fn query_round_config(env: Env, round: u32) -> ContractResult<BytesN<32>> {
+    pub fn query_round_config(env: Env, round: u32) -> Result<BytesN<32>, CircleError> {
         contract::query_round_config(&env, round)
     }
 

@@ -263,33 +263,49 @@ pub fn has_fallback_oracle(env: &Env) -> bool {
 mod tests {
     use super::*;
     use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::Env;
+    use soroban_sdk::{contract, contractimpl, Env};
+
+    #[contract]
+    struct TestContract;
+
+    #[contractimpl]
+    impl TestContract {
+        pub fn ping(_env: Env) -> u32 {
+            1
+        }
+    }
 
     #[test]
     fn test_set_and_get_primary_oracle() {
         let env = Env::default();
+        let contract = env.register(TestContract, ());
         let oracle = Address::generate(&env);
-        assert_eq!(get_primary_oracle(&env), None);
-        set_primary_oracle(&env, &oracle);
-        assert_eq!(get_primary_oracle(&env), Some(oracle));
+        assert_eq!(env.as_contract(&contract, || get_primary_oracle(&env)), None);
+        env.as_contract(&contract, || set_primary_oracle(&env, &oracle));
+        assert_eq!(
+            env.as_contract(&contract, || get_primary_oracle(&env)),
+            Some(oracle)
+        );
     }
 
     #[test]
     fn test_set_and_get_fallback_oracle() {
         let env = Env::default();
+        let contract = env.register(TestContract, ());
         let fallback = Address::generate(&env);
-        assert_eq!(get_fallback_oracle(&env), None);
-        set_fallback_oracle(&env, &fallback);
-        assert_eq!(get_fallback_oracle(&env), Some(fallback));
+        assert_eq!(env.as_contract(&contract, || get_fallback_oracle(&env)), None);
+        env.as_contract(&contract, || set_fallback_oracle(&env, &fallback));
+        assert_eq!(
+            env.as_contract(&contract, || get_fallback_oracle(&env)),
+            Some(fallback)
+        );
     }
 
     #[test]
-    fn test_fetch_active_rate_without_oracle_fails() {
+    fn test_get_yield_rate_without_oracle_returns_zero() {
         let env = Env::default();
-        assert_eq!(
-            fetch_active_rate(&env),
-            Err(CircleError::OracleUnavailable)
-        );
+        let contract = env.register(TestContract, ());
+        assert_eq!(env.as_contract(&contract, || get_yield_rate(&env, 0)), Ok(0));
     }
 }
 

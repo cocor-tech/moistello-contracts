@@ -26,7 +26,7 @@ pub struct Unpaused {
 pub fn is_paused(env: &Env) -> bool {
     env.storage()
         .instance()
-        .get(symbol_short!("paused"))
+        .get(&symbol_short!("paused"))
         .unwrap_or(false)
 }
 
@@ -38,7 +38,7 @@ pub fn pause(env: &Env, admin: &Address) -> Result<(), PauseError> {
     }
     env.storage()
         .instance()
-        .set(symbol_short!("paused"), &true);
+        .set(&symbol_short!("paused"), &true);
     Paused { by: admin.clone() }.publish(env);
     Ok(())
 }
@@ -51,7 +51,7 @@ pub fn unpause(env: &Env, admin: &Address) -> Result<(), PauseError> {
     }
     env.storage()
         .instance()
-        .set(symbol_short!("paused"), &false);
+        .set(&symbol_short!("paused"), &false);
     Unpaused { by: admin.clone() }.publish(env);
     Ok(())
 }
