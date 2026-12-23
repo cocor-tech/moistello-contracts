@@ -1609,6 +1609,40 @@ mod tests {
     }
 
     #[test]
+    fn test_pause_unpause_preserves_state_and_emits_events() {
+        use soroban_sdk::testutils::Events as _;
+
+        let env = Env::default();
+        let mut config = create_config(&env);
+        let admin = config.organizer.clone();
+        let (token, client) = setup_test_env(&env, &mut config);
+        let member = Address::generate(&env);
+        env.mock_all_auths();
+        mint_tokens(&env, &token, &member, 100000_0000000);
+        assert!(client.try_join(&member).is_ok());
+
+        let status_before = client.get_status();
+        let members_before = client.get_members();
+        let events_before = Events::all(&env.events()).len();
+
+        assert!(client.try_pause_circle(&admin).is_ok());
+        assert!(client
+            .try_contribute(&member, &config.contribution_amount, &0u32)
+            .is_err());
+        assert!(client.try_pause_circle(&admin).is_err());
+        assert_eq!(client.get_status(), status_before);
+        assert_eq!(client.get_members(), members_before);
+
+        assert!(client.try_unpause_circle(&admin).is_ok());
+        assert_eq!(client.get_status(), status_before);
+        assert_eq!(client.get_members(), members_before);
+        assert!(Events::all(&env.events()).len() >= events_before + 2);
+        assert!(client
+            .try_contribute(&member, &config.contribution_amount, &0u32)
+            .is_ok());
+    }
+
+    #[test]
     fn test_pause_unpause_unauthorized() {
         let env = Env::default();
         let mut config = create_config(&env);
