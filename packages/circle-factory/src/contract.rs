@@ -23,6 +23,20 @@ fn validate_config_address(env: &Env, address: &Address) -> Result<(), FactoryEr
     Ok(())
 }
 
+/// Single source of truth for deploy-time `CircleConfig` validation (#863).
+/// Called before spending gas on deployment or charging organizer rate limits.
+fn validate_circle_config(env: &Env, config: &CircleConfig) -> Result<(), FactoryError> {
+    validate_config_address(env, &config.organizer)?;
+    if config.max_members < 2
+        || config.contribution_amount <= 0
+        || config.total_rounds == 0
+        || config.payout_type > 3
+    {
+        return Err(FactoryError::InvalidConfig);
+    }
+    Ok(())
+}
+
 /// Reads and revalidates the protocol config propagated into new circles.
 fn load_factory_config(env: &Env) -> Result<FactoryConfig, FactoryError> {
     let config: FactoryConfig = env
@@ -285,13 +299,7 @@ pub fn set_factory_config(
 pub fn deploy_circle(env: &Env, config: &CircleConfig) -> Result<Address, FactoryError> {
     pause::when_not_paused(env).map_err(|_| FactoryError::ContractPaused)?;
     config.organizer.require_auth();
-    if config.max_members < 2
-        || config.contribution_amount <= 0
-        || config.total_rounds == 0
-        || config.payout_type > 3
-    {
-        return Err(FactoryError::InvalidConfig);
-    }
+    validate_circle_config(env, config)?;
     // Load before spending gas on a deployment, and before the rate-limit
     // counter is charged, so a misconfigured factory cannot burn organizer quota.
     let factory_config = load_factory_config(env)?;

@@ -477,6 +477,39 @@ fn test_set_factory_config_rejects_non_admin() {
 }
 
 #[test]
+fn test_privileged_entry_points_reject_non_admin() {
+    let env = Env::default();
+    let (client, _admin, _wh) = setup(&env);
+    let impostor = Address::generate(&env);
+
+    assert_eq!(
+        client.try_set_fee_config(&impostor, &100i128),
+        Err(Ok(FactoryError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_pause(&impostor),
+        Err(Ok(FactoryError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_unpause(&impostor),
+        Err(Ok(FactoryError::Unauthorized))
+    );
+}
+
+#[test]
+fn test_deploy_circle_rejects_zero_organizer() {
+    let env = Env::default();
+    let (client, _admin, _wh) = setup(&env);
+    let mut config = sample_config(&env, &Address::generate(&env));
+    config.organizer = zero_address(&env);
+
+    assert_eq!(
+        client.try_deploy_circle(&config),
+        Err(Ok(FactoryError::InvalidAddress))
+    );
+}
+
+#[test]
 fn test_set_factory_config_rejects_out_of_range_fee() {
     let env = Env::default();
     let (client, admin, _wh) = setup(&env);
