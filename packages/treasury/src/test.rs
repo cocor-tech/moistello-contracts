@@ -181,6 +181,29 @@ fn test_withdraw_unauthorized() {
     assert!(result.is_err());
 }
 
+#[test]
+fn test_admin_withdrawal_requires_stored_admin_role() {
+    let env = Env::default();
+    let (client, admin, token) = setup(&env);
+    let depositor = Address::generate(&env);
+    let impostor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    mint_tokens(&env, &token, &depositor, 1_000i128);
+    client.deposit_fee(&depositor, &1_000i128, &depositor);
+
+    assert_eq!(
+        client.try_withdraw(&impostor, &recipient, &100i128),
+        Err(Ok(TreasuryError::Unauthorized))
+    );
+    assert_eq!(client.get_balance(), 1_000i128);
+
+    client.withdraw(&admin, &recipient, &250i128);
+    assert_eq!(client.get_balance(), 750i128);
+    let token_client = soroban_sdk::token::Client::new(&env, &token);
+    assert_eq!(token_client.balance(&recipient), 250i128);
+}
+
 /* #[test]
 fn test_deposit_emits_event() {
     let env = Env::default();
