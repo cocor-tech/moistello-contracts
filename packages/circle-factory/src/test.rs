@@ -533,3 +533,86 @@ fn test_set_fee_config_mirrors_into_propagated_config() {
     assert_eq!(client.get_factory_config().unwrap().fee_bps, 750);
     assert_eq!(client.get_fee_config().fee_bps, 750);
 }
+
+// ── Deployment configuration boundaries (#943) ──────────────────────────────
+// Pins the valid ranges documented in docs/DEPLOYMENT-CONFIG.md: the factory
+// enforces max_members >= 2, contribution_amount > 0, total_rounds >= 1 and
+// payout_type <= 3, rejecting everything else with InvalidConfig.
+
+#[test]
+fn test_deploy_circle_accepts_boundary_minimum_config() {
+    let env = Env::default();
+    let (client, _admin, _wh) = setup(&env);
+    let organizer = Address::generate(&env);
+    let mut config = sample_config(&env, &organizer);
+    config.max_members = 2;
+    config.contribution_amount = 1;
+    config.total_rounds = 1;
+    config.payout_type = 3;
+
+    assert!(client.try_deploy_circle(&config).is_ok());
+    assert_eq!(client.get_circle_count(), 1);
+}
+
+#[test]
+fn test_deploy_circle_accepts_every_payout_type() {
+    let env = Env::default();
+    let (client, _admin, _wh) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    for payout_type in 0..=3u32 {
+        let mut config =
+            sample_config_with_slug(&env, &organizer, &std::format!("payout-{payout_type}"));
+        config.payout_type = payout_type;
+        assert!(
+            client.try_deploy_circle(&config).is_ok(),
+            "payout_type {payout_type} is documented valid and must deploy"
+        );
+    }
+    assert_eq!(client.get_circle_count(), 4);
+}
+
+#[test]
+fn test_deploy_circle_rejects_each_invalid_boundary() {
+    let env = Env::default();
+    let (client, _admin, _wh) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    // Each case mutates exactly one field of an otherwise valid config to a
+    // value just outside its documented range.
+    let cases: std::vec::Vec<(&str, CircleConfig)> = {
+        let mut v = std::vec::Vec::new();
+        for (label, mutate) in [
+            ("max_members=0", 0u8),
+            ("max_members=1", 1),
+            ("contribution_amount=0", 2),
+            ("contribution_amount=-1", 3),
+            ("total_rounds=0", 4),
+            ("payout_type=4", 5),
+            ("payout_type=u32::MAX", 6),
+        ] {
+            let mut config = sample_config_with_slug(&env, &organizer, label);
+            match mutate {
+                0 => config.max_members = 0,
+                1 => config.max_members = 1,
+                2 => config.contribution_amount = 0,
+                3 => config.contribution_amount = -1,
+                4 => config.total_rounds = 0,
+                5 => config.payout_type = 4,
+                _ => config.payout_type = u32::MAX,
+            }
+            v.push((label, config));
+        }
+        v
+    };
+
+    for (label, config) in cases {
+        assert_eq!(
+            client.try_deploy_circle(&config),
+            Err(Ok(FactoryError::InvalidConfig)),
+            "{label} is outside its documented range and must be rejected"
+        );
+    }
+    // No rejected config deployed anything.
+    assert_eq!(client.get_circle_count(), 0);
+}
