@@ -288,3 +288,47 @@ fn test_rescue_tokens_transfers_and_updates_balance_for_managed_token() {
     let token_client = soroban_sdk::token::Client::new(&env, &token);
     assert_eq!(token_client.balance(&recipient), 250i128);
 }
+
+#[test]
+fn test_fee_deposit_and_withdraw_conserve_balance() {
+    let env = Env::default();
+    let (client, admin, token) = setup(&env);
+    let c1 = Address::generate(&env);
+    let c2 = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_client = soroban_sdk::token::Client::new(&env, &token);
+
+    mint_tokens(&env, &token, &c1, 1_500i128);
+    mint_tokens(&env, &token, &c2, 2_500i128);
+
+    client.deposit_fee(&c1, &1_000i128, &c1);
+    assert_eq!(client.get_balance(), 1_000i128);
+    assert_eq!(token_client.balance(&client.address), 1_000i128);
+
+    client.withdraw(&admin, &recipient, &400i128);
+    assert_eq!(client.get_balance(), 600i128);
+    assert_eq!(token_client.balance(&client.address), 600i128);
+    assert_eq!(token_client.balance(&recipient), 400i128);
+
+    client.deposit_fee(&c2, &2_500i128, &c2);
+    client.deposit_fee(&c1, &500i128, &c1);
+    assert_eq!(client.get_balance(), 3_600i128);
+    assert_eq!(token_client.balance(&client.address), 3_600i128);
+
+    // Failed over-withdrawal and zero-deposit must leave both tracked and on-chain balances unchanged.
+    assert_eq!(
+        client.try_withdraw(&admin, &recipient, &3_601i128),
+        Err(Ok(TreasuryError::InsufficientBalance))
+    );
+    assert_eq!(
+        client.try_deposit_fee(&c1, &0i128, &c1),
+        Err(Ok(TreasuryError::InvalidAmount))
+    );
+    assert_eq!(client.get_balance(), 3_600i128);
+    assert_eq!(token_client.balance(&client.address), 3_600i128);
+
+    client.withdraw(&admin, &recipient, &3_600i128);
+    assert_eq!(client.get_balance(), 0i128);
+    assert_eq!(token_client.balance(&client.address), 0i128);
+    assert_eq!(token_client.balance(&recipient), 4_000i128);
+}
